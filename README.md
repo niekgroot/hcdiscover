@@ -4,6 +4,8 @@
 
 It uses the same discovery as the MUSE VS Code Extension. It reads from devices and never changes anything on them. It logs in only to controllers that have insecure HControl disabled: when only Secure HControl is available, it asks them for their device list with an authenticated request (see [Controllers with insecure HControl disabled](#controllers-with-insecure-hcontrol-disabled)).
 
+![hcdiscover discovering a MUSE controller on another subnet and the devices it lists](screenshot.png)
+
 ## Getting started
 
 The tool needs Python 3.9 or later and nothing else: it uses only the Python standard library, so there is nothing to install. Run it from the directory that contains `hcdiscover.py`:
