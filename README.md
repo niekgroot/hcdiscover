@@ -2,7 +2,7 @@
 
 `hcdiscover.py` finds Harman HControl devices on the network and keeps a live log of them: when each device is discovered, when its details change, and when it stops responding.
 
-It uses the same discovery as the MUSE VS Code Extension. It reads from devices and never changes anything on them. It logs in only to controllers that have insecure HControl disabled: when only Secure HControl is available, it asks them for their device list with an authenticated request (see [Controllers with insecure HControl disabled](#controllers-with-insecure-hcontrol-disabled)).
+It uses the same discovery mechanism as the AVX Manager and the MUSE VS Code Extension, and reads from devices but never changes anything on them. It authenticates with controllers that have only secure HControl (see [Controllers with insecure HControl disabled](#controllers-with-insecure-hcontrol-disabled)).
 
 ![hcdiscover discovering a MUSE controller on another subnet and the devices it lists](screenshot.png)
 
