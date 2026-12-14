@@ -157,9 +157,9 @@ To leave child devices out, add `--no-children`.
 
 ### Controllers with insecure HControl disabled
 
-Controllers are asked for devices they can see and the endpoints they host via HControl on TCP port 4197. No login is needed while **HControl** (insecure HControl) is enabled, as it is by default.
+Controllers are asked for devices they can see and the endpoints they host via HControl on TCP port 4197. Controllers that are configured with only secure **HControl** enabled do not provide a list of devices they have discovered, so the web API is used instead (HTTPS, falling back to HTTP).
 
-When only **Secure HControl** is enabled, the web API is used instead (HTTPS, else HTTP). It logs in as `admin` with the factory default password `password`. If the controllers use another password, give it with `--password`, or set it in the environment so it stays out of the shell history. Give another user with `--user` or `HCONTROL_USER`:
+It logs in as `admin` with the factory default password `password`. If the controllers use another password, give it with `--password`, or set it in the environment so it stays out of the shell history. Give another user with `--user` or `HCONTROL_USER`:
 
 ```shell
 export HCONTROL_PASSWORD='the-controller-password'   # macOS / Linux
