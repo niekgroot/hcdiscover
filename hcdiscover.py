@@ -500,6 +500,8 @@ class Discovery:
             # Pause after the whole round has been sent.
             replies = self._replies
             self._stop.wait(self.interval_s)
+            if self._stop.is_set():
+                return  # quit: don't re-open listeners or report devices lost
             # Only count silence once a device has been seen, so that a network
             # without devices doesn't keep re-opening the listeners.
             with self.lock:
@@ -555,8 +557,12 @@ class Discovery:
         # the port, so replies to their (shorter) requests arrive too: merge
         # rather than overwrite. A field that was missing or empty and is now
         # filled in counts as a change, as does a changed value; a reply that
-        # leaves a field out changes nothing.
+        # leaves a field out changes nothing. Nothing is reported once
+        # stopped: replies and controller lists still in flight when the user
+        # quits are dropped quietly.
         with self.lock:
+            if self._stop.is_set():
+                return
             self.last_seen[ip] = time.monotonic()
             old = self.devices.setdefault(ip, {})
             changes = {
@@ -719,6 +725,8 @@ class Discovery:
         cutoff = time.monotonic() - expire_s
         gone = []
         with self.lock:
+            if self._stop.is_set():
+                return
             for ip, seen in list(self.last_seen.items()):
                 if seen < cutoff:
                     info = self.devices.pop(ip)
@@ -752,9 +760,12 @@ class Console:
         self.prompt = None  # set while input() is pending
         self.quiet = True
         self.held = []
+        self.closed = False  # set on quit: nothing more is printed
 
     def notice(self, line):
         with self.lock:
+            if self.closed:
+                return
             if self.quiet:
                 self.held.append(line)
             elif self.prompt is None or not (sys.stdin.isatty() and sys.stdout.isatty()):
@@ -945,6 +956,10 @@ def interactive(targets=(), interval_s=DISCOVERY_INTERVAL_S, target_specs=(), lo
                 print_list(discovery.snapshot(), timestamps)
 
     except (KeyboardInterrupt, EOFError):
+        # Stop first, so no device line can follow "Quit.".
+        discovery.stop()
+        with console.lock:
+            console.closed = True
         logging.info("Discovery quit by user")
         print("\nQuit.")
     finally:
