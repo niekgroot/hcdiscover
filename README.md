@@ -8,7 +8,7 @@ It uses the same discovery mechanism as the AVX Manager and the MUSE VS Code Ext
 
 ## Getting started
 
-The tool needs Python 3.9 or later and nothing else: it uses only the Python standard library, so there is nothing to install. Run it from the directory that contains `hcdiscover.py`:
+The tool needs Python 3.9 or later and nothing else: it uses only the Python standard library, so there are no packages to install. Run it from the directory that contains `hcdiscover.py`:
 
 ```shell
 python hcdiscover.py
@@ -17,6 +17,23 @@ python hcdiscover.py
 On macOS and Linux, use `python3` if `python` is not found.
 
 Press **Enter** at any time to list the devices currently responding, and **Ctrl+C** to quit. The screen shows events as they happen; to show the date and time of each, add `--timestamps`. Nothing is written to disk unless you add `--log` (see [Troubleshooting](#troubleshooting)), so the tool can be run from any directory.
+
+### Running it from any terminal
+
+To run the tool by name from any terminal and folder, without typing its path, install it as a command:
+
+```shell
+python hcdiscover.py --install
+```
+
+Then open a new terminal and type `hcdiscover`, with any options; Tab completes the name after the first few letters. The command runs `hcdiscover.py` from where it is now, so changes to the script apply straight away. After moving the script, run `--install` again. To remove the command, run `python hcdiscover.py --uninstall`.
+
+| System | What `--install` does |
+|---|---|
+| macOS and Linux | Adds a link named `hcdiscover` to `~/.local/bin`, the folder pipx and uv also use. If that folder is not on your PATH yet, as on a new Mac, it prints the line to add to your shell's startup file (for example `~/.zshrc`) |
+| Windows | Adds a small `hcdiscover.cmd` to `%USERPROFILE%\.local\bin` that runs the script with the `py` launcher, and adds that folder to your user PATH. Works in Command Prompt and PowerShell. After Ctrl+C, Command Prompt may ask `Terminate batch job (Y/N)?`: either answer is fine |
+
+If `XDG_BIN_HOME` is set, the command goes there instead. `--install` never replaces a file it did not make, and `--uninstall` leaves PATH as it is.
 
 ## Reading the output
 
@@ -208,3 +225,5 @@ To keep a log, add `--log`. Each run then writes a new log file under `logs/` ne
 | `--columns LIST` | The columns to show, comma-separated, in that order: any of `ip`, `name`, `model`, `class`, `mac`, `serial`, `firmware`, `status` (default: all but `class` and `status`) |
 | `--wrap` | Let lines wider than the window wrap, instead of cutting them at its edge |
 | `--log [DIR]` | Also write a log file of every event and what discovery did, in `DIR` (default `logs/` next to `hcdiscover.py`). Without it, nothing is written |
+| `--install` | Make `hcdiscover` a command you can run by name from any terminal (see [Running it from any terminal](#running-it-from-any-terminal)), then exit |
+| `--uninstall` | Remove the command `--install` made, then exit |
