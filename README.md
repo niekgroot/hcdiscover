@@ -2,7 +2,7 @@
 
 `hcdiscover.py` finds Harman HControl devices on the network and keeps a live log of them: when each device is discovered, when its details change, and when it stops responding.
 
-It uses the same discovery mechanism as the AVX Manager and the MUSE VS Code Extension, and reads from devices but never changes anything on them. It authenticates with controllers that have only secure HControl (see [Controllers with insecure HControl disabled](#controllers-with-insecure-hcontrol-disabled)).
+It uses the same discovery mechanism as the AVX Manager and the MUSE VS Code Extension, and reads from devices but never changes anything on them. It asks controllers over secure HControl where they support it (see [Secure HControl](#secure-hcontrol)).
 
 ![hcdiscover discovering a MUSE controller on another subnet and the devices it lists](screenshot.png)
 
@@ -16,7 +16,7 @@ python hcdiscover.py
 
 On macOS and Linux, use `python3` if `python` is not found.
 
-Press **Enter** at any time to list the devices currently responding, and **Ctrl+C** to quit. The path of the log file is shown on the last line when the tool exits. The screen shows events as they happen; the log file records every event with its date and time. To show the date and time on screen too, add `--timestamps`.
+Press **Enter** at any time to list the devices currently responding, and **Ctrl+C** to quit. The screen shows events as they happen; to show the date and time of each, add `--timestamps`. Nothing is written to disk unless you add `--log` (see [Troubleshooting](#troubleshooting)), so the tool can be run from any directory.
 
 ## Reading the output
 
@@ -26,9 +26,9 @@ Discovering HControl devices...
   Interval:  5s between rounds
 Enter to list devices, Ctrl+C to quit
 
-    #  IP Address      Name                            Model           Class                        MAC Address       Serial Number     Firmware     Status
-+   1  172.16.1.74     CE-COM2-AB1041                  CE-Series       amx.ceseries.ce-com2         00:60:9F:AB:10:41 15500138485       1.2.3.0      Running
-+   2  172.16.1.88     MUSE-ABDC10                     MU-3300         amx.museries.mu              00:60:9F:AB:DC:10 15500158266       1.4.118      Running
+    #  IP Address      Name                            Model                   MAC Address       Serial Number     Firmware
++   1  172.16.1.74     CE-COM2-AB1041                  CE-Series               00:60:9F:AB:10:41 15500138485       1.2.3.0
++   2  172.16.1.88     MUSE-ABDC10                     MU-3300                 00:60:9F:AB:DC:10 15500158266       1.4.118
 ```
 
 The header shows what is being discovered:
@@ -38,11 +38,13 @@ The header shows what is being discovered:
 - **Interval**: the pause between discovery rounds.
 - **Children**: shown only with `--no-children` (see [Child devices hosted by a controller](#child-devices-hosted-by-a-controller)).
 
-With `--timestamps`, each line starts with the date and time, in the same format as the log file:
+Lines wider than the window are cut at its edge and end in `…`, so they don't wrap (add `--wrap` to let them wrap). To choose the columns and their order, use `--columns`, for example `--columns ip,name,model,firmware` for a narrow window. The columns are `ip`, `name`, `model`, `class`, `mac`, `serial`, `firmware` and `status` (the device state, nearly always `Running`). All but `class` (the HControl device class) and `status` are shown by default. The notes (`via`, `child of`, `port`) always come last, and the log file always has every column.
+
+With `--timestamps`, each line starts with the date and time, in the same format as the log file (see `--log`):
 
 ```text
-Time                        #  IP Address      Name                            Model           Class                        MAC Address       Serial Number     Firmware     Status
-2026-12-11 23:10:32,123 +   1  172.16.1.74     CE-COM2-AB1041                  CE-Series       amx.ceseries.ce-com2         00:60:9F:AB:10:41 15500138485       1.2.3.0      Running
+Time                        #  IP Address      Name                            Model                   MAC Address       Serial Number     Firmware
+2026-12-11 23:10:32,123 +   1  172.16.1.74     CE-COM2-AB1041                  CE-Series               00:60:9F:AB:10:41 15500138485       1.2.3.0
 ```
 
 Each line starts with a mark:
@@ -50,7 +52,7 @@ Each line starts with a mark:
 | Mark | Meaning |
 |---|---|
 | `+` | Device discovered |
-| `~` | Device reported new or changed details (name, model, MAC address, serial number, firmware or status), or a controller refused the login credentials |
+| `~` | Device reported new or changed details (name, model, MAC address, serial number, firmware or status) |
 | `-` | Device disconnected: no reply for three rounds (about 17 seconds by default) |
 
 ## Example: a unit updating its firmware
@@ -58,9 +60,9 @@ Each line starts with a mark:
 The log continues from the example above while CE-COM2-AB1041 is updated from 1.2.3.0 to 1.2.12.0:
 
 ```text
--   1  172.16.1.74     CE-COM2-AB1041                  CE-Series       amx.ceseries.ce-com2         00:60:9F:AB:10:41 15500138485       1.2.3.0      Running
-+   1  172.16.1.74     CE-COM2-AB1041                  CE-COM2         amx.ceseries.ce-com2         -                 -                 -            -            via 172.16.1.88
-~   1  172.16.1.74     CE-COM2-AB1041                  CE-COM2         amx.ceseries.ce-com2         00:60:9F:AB:10:41 15500138485       1.2.12.0     Running      via 172.16.1.88
+-   1  172.16.1.74     CE-COM2-AB1041                  CE-Series               00:60:9F:AB:10:41 15500138485       1.2.3.0
++   1  172.16.1.74     CE-COM2-AB1041                  CE-COM2                 -                 -                 -            via 172.16.1.88
+~   1  172.16.1.74     CE-COM2-AB1041                  CE-COM2                 00:60:9F:AB:10:41 15500138485       1.2.12.0     via 172.16.1.88
 ```
 
 1. `-`: the unit stopped replying while it restarted.
@@ -72,9 +74,9 @@ The log continues from the example above while CE-COM2-AB1041 is updated from 1.
 Press **Enter** while the tool runs to list every device currently responding:
 
 ```text
-    #  IP Address      Name                            Model           Class                        MAC Address       Serial Number     Firmware     Status
-    1  172.16.1.74     CE-COM2-AB1041                  CE-COM2         amx.ceseries.ce-com2         00:60:9F:AB:10:41 15500138485       1.2.12.0     Running      via 172.16.1.88
-    2  172.16.1.88     MUSE-ABDC10                     MU-3300         amx.museries.mu              00:60:9F:AB:DC:10 15500158266       1.4.118      Running
+    #  IP Address      Name                            Model                   MAC Address       Serial Number     Firmware
+    1  172.16.1.74     CE-COM2-AB1041                  CE-COM2                 00:60:9F:AB:10:41 15500138485       1.2.12.0     via 172.16.1.88
+    2  172.16.1.88     MUSE-ABDC10                     MU-3300                 00:60:9F:AB:DC:10 15500158266       1.4.118
 ```
 
 To discover for two rounds (about 10 seconds), print the list once and exit, use `--list`:
@@ -115,16 +117,18 @@ Discovering HControl devices...
   Interval:  5s between rounds
 Enter to list devices, Ctrl+C to quit
 
-    #  IP Address      Name                            Model           Class                        MAC Address       Serial Number     Firmware     Status
-+   1  172.16.2.83     MUSE-ABC991                     MU-1300         amx.museries.mu              00:60:9F:AB:C9:91 15500122222       1.4.87       Running
-+   2  172.16.2.81     N2622S-8B6DCA                   N2622S-SA       amx.svsi.n2600s              00:19:0B:8B:6D:CA N2622S15601302235 2.0.13.0     Running      via 172.16.2.83
-+   3  172.16.2.80     N2612S-8B725A                   N2612S-SA       amx.svsi.n2600s              00:19:0B:8B:72:5A N2612S15601302819 2.0.13.0     Running      via 172.16.2.83
-+   4  172.16.2.70     N2612S-000001                   N2612S-SA       amx.svsi.n2600s              00:19:0B:8B:FB:66 N2612S15601322429 2.0.21.0     Running      via 172.16.2.83
+    #  IP Address      Name                            Model                   MAC Address       Serial Number     Firmware
++   1  172.16.2.83     MUSE-ABC991                     MU-1300                 00:60:9F:AB:C9:91 15500122222       1.4.87
++   2  172.16.2.81     N2622S-8B6DCA                   N2622S-SA               00:19:0B:8B:6D:CA N2622S15601302235 2.0.13.0     via 172.16.2.83
++   3  172.16.2.80     N2612S-8B725A                   N2612S-SA               00:19:0B:8B:72:5A N2612S15601302819 2.0.13.0     via 172.16.2.83
++   4  172.16.2.70     N2612S-000001                   N2612S-SA               00:19:0B:8B:FB:66 N2612S15601322429 2.0.21.0     via 172.16.2.83
 ```
 
 Only the controller at 172.16.2.83 was targeted; the other devices were found through its device list.
 
 Devices on other subnets reply directly to the computer's address, so they must be able to reach it over the network.
+
+The tool follows changes to the computer's network connections while it runs. When a connection is added or removed, or its IP address changes (for example a USB Ethernet adapter plugged in, or Wi-Fi joining another network), discovery switches over by the next round. In the live view this is shown as `Network changed:` followed by the connections now used, and devices on a newly connected network are discovered.
 
 ### Larger systems
 
@@ -142,55 +146,44 @@ The last column shows `via` and the controller that listed the device. A device 
 
 ### Child devices hosted by a controller
 
-A MUSE controller also hosts endpoints of its own, such as `idevice`, `led` and the drivers for devices it controls. They share the controller's IP address and do not answer discovery themselves, so they are listed from the controller's list, with the controller's IP address and `child of <controller IP>` in the last column. The Class column shows the endpoint's driver. Child devices report no model of their own, and MAC address and serial number are left empty, as they would be the controller's:
+A MUSE controller also hosts endpoints of its own, such as `idevice`, `led` and the drivers for devices it controls. They share the controller's IP address and do not answer discovery themselves, so they are listed from the controller's list, with the controller's IP address and `child of <controller IP>` in the last column. The Class column (`--columns` with `class`) shows the endpoint's driver. Child devices report no model of their own, and MAC address and serial number are left empty, as they would be the controller's:
 
 ```text
-   12  172.16.2.113    MUSE-ABC991                     MU-1300         amx.museries.mu              00:60:9F:AB:C9:91 15500122222       1.4.87       Running
-   13  172.16.2.113    SoundwebLondonBLU-50v2-12088    -               com.amx.thing.hiqnet         -                 -                 1.15.45      Running      child of 172.16.2.113
-   14  172.16.2.113    idevice                         -               com.amx.thing.idevice        -                 -                 -            Running      child of 172.16.2.113
-   15  172.16.2.113    led                             -               com.amx.thing.led            -                 -                 -            Running      child of 172.16.2.113
+   12  172.16.2.113    MUSE-ABC991                     MU-1300                 00:60:9F:AB:C9:91 15500122222       1.4.87
+   13  172.16.2.113    SoundwebLondonBLU-50v2-12088    -                       -                 -                 1.15.45      child of 172.16.2.113
+   14  172.16.2.113    idevice                         -                       -                 -                 -            child of 172.16.2.113
+   15  172.16.2.113    led                             -                       -                 -                 -            child of 172.16.2.113
 ```
 
 A child device is reported disconnected when the controller stops listing it, or when the controller itself disconnects.
 
 To leave child devices out, add `--no-children`.
 
-### Controllers with insecure HControl disabled
+### The MUSE in a Soundweb OMNI
 
-Controllers are asked for devices they can see and the endpoints they host via HControl on TCP port 4197. Controllers that are configured with only secure **HControl** enabled do not provide a list of devices they have discovered, so the web API is used instead (HTTPS, falling back to HTTP).
-
-It logs in as `admin` with the factory default password `password`. If the controllers use another password, give it with `--password`, or set it in the environment so it stays out of the shell history. Give another user with `--user` or `HCONTROL_USER`:
-
-```shell
-export HCONTROL_PASSWORD='the-controller-password'   # macOS / Linux
-python hcdiscover.py
-```
-
-```powershell
-$env:HCONTROL_PASSWORD = 'the-controller-password'   # Windows PowerShell
-python hcdiscover.py
-```
-
-The credentials are only used for controllers that refuse the HControl list, and the same credentials are used for each of them. With `--no-children` they are not used at all: the list of devices a controller can see needs no login, only its child devices do. If a controller refuses them, its line is reported again with `~` and `login failed` in the last column, and that controller is not tried again until the tool is restarted so the user account is not locked:
+A BSS Soundweb OMNI has a MUSE controller built in. It has the OMNI's IP address but is a device of its own, on HControl port 54197 instead of 4197, so it is shown on its own line with `port 54197` in the last column. Its child devices show `child of <IP address>:54197`:
 
 ```text
-~   2  172.16.1.88     MUSE-ABDC10                     MU-3300         amx.museries.mu              00:60:9F:AB:DC:10 15500158266       1.4.118      Running      login failed
+    5  172.16.2.241    OMNI256p-ACA6C0                 256p                    00:60:9f:ac:a6:c0 15500265720       2.2.294.9
+   11  172.16.2.241    MUSE-ACA6C0                     Soundweb OMNI Processor 00:60:9F:AC:A6:C0 15500265720       2.2.294.9    port 54197
+   17  172.16.2.241    SoundwebLondonBLU-50v2-12088    -                       -                 -                 1.15.72      child of 172.16.2.241:54197
 ```
 
-Child devices listed through the web API include configured devices that are not online, shown with Status `Offline`:
+On the OMNI's own subnet, the MUSE announces itself every 10 seconds and is discovered from that, as in AVX Manager. On other subnets, the tool sends discovery to port 54197 of every OMNI it finds. Any other device that announces itself on a port other than 4197 is discovered the same way.
 
-```text
-    4  172.16.1.88     AMX-6100                        -               com.amx.thing.icsp           -                 -                 -            Running      child of 172.16.1.88
-    5  172.16.1.88     dvTP                            -               -                            -                 -                 -            Offline      child of 172.16.1.88
-```
+### Secure HControl
 
-When one comes online or goes offline, it is reported with `~`. With HTTP and HTTPS also disabled, the controller gives no list at all; it is still discovered itself.
+Controllers are asked for the devices they can see and the endpoints they host via HControl on TCP port 4197, using secure HControl: the tool sends HControl's `starttls` command, and the rest of the connection is encrypted with TLS. This also works with controllers that have insecure HControl disabled. No login is needed.
+
+If a controller does not support secure HControl, it is asked over plain HControl instead. That happens when it answers `starttls` with an error, closes the connection, or does not answer within 5 seconds. With `--log`, the log file records each controller that uses plain HControl, with the reason, and the tool keeps using plain HControl for it until it is restarted. If a controller accepts `starttls` but the TLS connection then fails, the tool does not switch to plain HControl: the controller's list is logged as failed and tried again the next round.
+
+The controller's certificate is not checked, because controllers usually have a self-signed or privately issued certificate. The connection is encrypted, but the tool does not confirm the controller's identity.
 
 ## Other programs using UDP port 4197
 
 Replies always arrive on UDP port 4197. If another program uses that port at the same time (a second copy of this tool, AVX Manager, or the MUSE VS Code Extension), only one of them receives the replies. On macOS that is the program that opened the port most recently.
 
-To recover from this, the tool re-opens its listeners if no device has replied for two rounds, which makes them the most recent again. This happens without a message on screen, because devices that are restarting or offline cause the same silence and re-opening does no harm then. It is recorded in the log file. If devices keep being reported disconnected and discovered again while another such program is running, close that program.
+To recover from this, the tool re-opens its listeners if no device has replied for two rounds, which makes them the most recent again. This happens without a message on screen, because devices that are restarting or offline cause the same silence and re-opening does no harm then. With `--log`, it is recorded in the log file. If devices keep being reported disconnected and discovered again while another such program is running, close that program.
 
 ## Troubleshooting
 
@@ -200,7 +193,7 @@ If a device does not appear, check that:
 - Python is allowed through the firewall. Discovery replies arrive as incoming UDP on port 4197; allow the prompt from macOS or Windows Defender Firewall if one appears;
 - no other program is listening on UDP port 4197, such as Packet Sender's UDP server.
 
-Each run writes a log under `logs/`, for example `logs/hcdiscover-20261207-123515.log`. It records every event, where discovery was broadcast, the controllers found, the devices added from their lists, and controllers whose list could not be fetched, with the reason. Passwords are never logged.
+To keep a log, add `--log`. Each run then writes a new log file under `logs/` next to `hcdiscover.py`, for example `logs/hcdiscover-20261207-123515.log`, or in another directory given as `--log DIR`. Its path is shown on the last line when the tool exits. The log records every event, where discovery was broadcast, the controllers found, the devices added from their lists, and controllers whose list could not be fetched, with the reason. If the log file's drive becomes unavailable while the tool runs, discovery carries on: events in the meantime are not logged, and when the drive is back the log continues with a line saying from when events are missing.
 
 ## Options
 
@@ -210,7 +203,8 @@ Each run writes a log under `logs/`, for example `logs/hcdiscover-20261207-12351
 | `--target ADDRS` | Also send discovery to these addresses, ranges or subnets, like AVX Manager's Managing Subnet Devices. Comma-separated and/or repeated |
 | `--no-local` | Do not broadcast on the local networks; only discover the `--target` addresses and devices listed by controllers found there. Needs `--target` |
 | `--interval SECONDS` | Pause between discovery rounds, at least 1 (default 5) |
-| `--no-children` | Leave out child devices (the endpoints a controller hosts, shown as `child of <controller IP>`). Controllers are then not logged in to |
+| `--no-children` | Leave out child devices (the endpoints a controller hosts, shown as `child of <controller IP>`) |
 | `--timestamps` | Start each live `+`, `~` and `-` line with the date and time, in the same format as the log file. Not with `--list` |
-| `--password PASSWORD` | Password to log in to controllers with insecure HControl disabled, to list the devices behind them (default `$HCONTROL_PASSWORD`, else `password`) |
-| `--user USER` | User to log in to those controllers with (default `$HCONTROL_USER`, else `admin`) |
+| `--columns LIST` | The columns to show, comma-separated, in that order: any of `ip`, `name`, `model`, `class`, `mac`, `serial`, `firmware`, `status` (default: all but `class` and `status`) |
+| `--wrap` | Let lines wider than the window wrap, instead of cutting them at its edge |
+| `--log [DIR]` | Also write a log file of every event and what discovery did, in `DIR` (default `logs/` next to `hcdiscover.py`). Without it, nothing is written |

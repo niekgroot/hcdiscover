@@ -6,8 +6,8 @@ Discovers HControl devices (Harman) continuously in the background and
 logs them as they are discovered (+), change (~) or are
 disconnected (-, no longer replying). Press Enter to list the devices
 currently responding. With --timestamps, each live event line starts with
-the date and time, as in the log file.
-Every event is also written, with a timestamp, to a log file under logs/.
+the date and time. With --log, every event is also written, with a
+timestamp, to a log file (by default under logs/ next to this script).
 
 Can also be imported as a module (Discovery, list_once).
 
@@ -30,17 +30,26 @@ then list, on one connection):
   @list {"endpoints":[{"ip":"...","realIP":"...","name":"...",...}, ...],"command":"discovered"}
 Listed devices that don't already reply are sent discovery directly. The
 endpoints a controller hosts (child devices) share the controller's address
-and don't answer discovery, so they are shown straight from the list, keyed
-internally as <controller ip>&<name>, unless --no-children.
+and port and don't answer discovery, so they are shown straight from the
+list, unless --no-children.
 
-Controllers with insecure HControl disabled are asked instead over their
-JSON-RPC API on a WebSocket (wss://<ip>/api/rpc, else ws://<ip>:80/api/rpc, as
-used by the MUSE VS Code Extension), after logging in: "discovered" for the
-devices they can see, "devices" for the endpoints they host. The login is
---user/$HCONTROL_USER, else admin, with --password/$HCONTROL_PASSWORD, else
-the factory default password. A failed login is
-logged once and not retried; "discovered" is still asked. With --no-children
-there is no login: only "discovered" is asked.
+Controllers are asked over secure HControl: starttls on the same port, after
+which the connection continues over TLS (controllers with insecure HControl
+disabled refuse plain requests with {"error":"unsecure traffic not allowed"}):
+  starttls {}
+  @starttls
+  <TLS handshake, then disco and list as above>
+A device that doesn't support starttls (error reply, connection closed, or no
+reply) is asked over plain HControl instead, and remembered as plain from then on.
+
+Endpoints off the standard port: a BSS Soundweb OMNI runs a MUSE controller of
+its own on the same address, as an HControl endpoint on port 54197 (UDP and
+TCP). On its subnet it broadcasts its own disco request from that port, with
+"replyport"; any such request off port 4197 makes that address and port a
+target. From other subnets, every OMNI found is also sent disco on port 54197.
+
+Devices are keyed by (ip, port), which is also where discovery is sent to
+them; a child device by its controller's (ip, port) and its name.
 
 Usage:
   python3 hcdiscover.py                 # discover continuously
@@ -49,6 +58,8 @@ Usage:
   python3 hcdiscover.py --target 172.16.3.0/24 --interval 30  # larger systems
   python3 hcdiscover.py --target 172.16.3.0/24 --no-local     # remote site only
   python3 hcdiscover.py --no-children --timestamps            # no child devices; time each event
+  python3 hcdiscover.py --columns ip,name,model,firmware      # fewer columns, for a narrow window
+  python3 hcdiscover.py --log                                  # also log to logs/ next to this script
 
 --target addresses are sent discovery in addition to the local broadcasts
 (unless --no-local); devices on other subnets reply to this machine's address.
@@ -56,16 +67,15 @@ Usage:
 """
 
 import argparse
-import base64
 import ctypes
 import ctypes.util
 import ipaddress
 import json
 import logging
 import os
+import shutil
 import socket
 import ssl
-import struct
 import sys
 import threading
 import time
@@ -111,11 +121,15 @@ CONTROLLER_MODES = ("router", "controller")
 CONTROLLER_TIMEOUT_S = 5
 LIST_REQUEST = b'list {"command":"discovered"}\n'
 
-# Controller JSON-RPC API, for controllers that refuse the HControl list.
-API_PATH = "/api/rpc"
-API_PORTS = ((443, True), (80, False))  # (port, TLS), in the order tried
-DEFAULT_USER = "admin"
-DEFAULT_PASSWORD = "password"  # factory default
+# A BSS Soundweb OMNI ("mode":"controller") runs a MUSE controller of its own
+# on the same address, as a separate HControl endpoint on this port (UDP and
+# TCP). On its own subnet it announces itself with a disco request carrying
+# "replyport"; from other subnets it is found by sending disco to this port.
+OMNI_MUSE_PORT = 54197
+
+# Secure HControl: switches an HControl connection to TLS. Tried first;
+# controllers that don't support it are asked over plain HControl.
+STARTTLS_REQUEST = b"starttls {}\n"
 
 # Fields asked for in every disco request.
 DISCO_PARAMS = [
@@ -129,7 +143,7 @@ DISCO_PARAMS = [
 DISCO_REQUEST = ("disco " + json.dumps({"params": DISCO_PARAMS}, separators=(",", ":")) + "\n").encode()
 
 # Fields reported as changes ("~" notices).
-WATCHED_FIELDS = ("name", "model", "mac", "serialnumber", "version", "devicestate", "loginfailed")
+WATCHED_FIELDS = ("name", "model", "mac", "serialnumber", "version", "devicestate")
 
 LOG_DIR = Path(__file__).parent / "logs"
 
@@ -211,13 +225,29 @@ def local_interfaces():
 
 
 def broadcast_interfaces():
-    """local_interfaces(), or just the default interface if they can't be listed."""
+    """local_interfaces(), or just the default interface if they can't be
+    listed; none if there is no network at all."""
     try:
         interfaces = local_interfaces()
     except (OSError, AttributeError, ValueError) as exc:
         logging.warning("Cannot list network interfaces (%s); broadcasting on the default one", exc)
         interfaces = []
-    return interfaces or [(None, local_ip_for((BROADCAST, HCONTROL_PORT)), None, None)]
+    if not interfaces:
+        try:
+            interfaces = [(None, local_ip_for((BROADCAST, HCONTROL_PORT)), None, None)]
+        except OSError:  # no network: re-bound when one appears
+            logging.info("No network interface to broadcast on")
+    return interfaces
+
+
+def network_state():
+    """What the listeners depend on: the local interfaces and their addresses.
+    Compared every round to notice interfaces connecting, disconnecting or
+    changing address. None if they can't be listed."""
+    try:
+        return frozenset(local_interfaces())
+    except (OSError, AttributeError, ValueError):
+        return None
 
 
 def describe_interface(name, address, broadcast, network):
@@ -251,134 +281,102 @@ def open_listener(local_ip):
     return sock
 
 
-def env_credentials():
-    """(user, password) from $HCONTROL_USER and $HCONTROL_PASSWORD, else the defaults."""
-    return (
-        os.environ.get("HCONTROL_USER") or DEFAULT_USER,
-        os.environ.get("HCONTROL_PASSWORD") or DEFAULT_PASSWORD,
-    )
+class StartTLSUnsupported(ConnectionError):
+    """The device doesn't support secure HControl (starttls)."""
 
 
-def hcontrol_list(ip):
-    """A controller's list over HControl on TCP 4197: [{"ip", "realIP", "name",
-    "classname", ...}, ...], the devices it can see and the endpoints it hosts.
-
-    disco is sent first: without it, hosted endpoints are
-    usually listed without their network fields. HControl is lockstep, so each
-    reply is awaited before the next request.
-    """
-    with socket.create_connection((ip, HCONTROL_PORT), timeout=CONTROLLER_TIMEOUT_S) as sock, \
-            sock.makefile("rb") as reader:
-        def request(message, reply_prefix):
-            sock.sendall(message)
-            while True:
-                line = reader.readline()
-                if not line:
-                    raise ConnectionError("connection closed")
-                if line.startswith(reply_prefix):
-                    return json.loads(line[len(reply_prefix):])
-
-        request(DISCO_REQUEST, b"@disco ")
-        reply = request(LIST_REQUEST, b"@list ")
-        if "error" in reply:  # e.g. "unsecure traffic not allowed"
-            raise ConnectionError(f"list refused: {reply['error']}")
-        return [e for e in reply.get("endpoints") or [] if isinstance(e, dict)]
+def describe(key):
+    """A device key, (ip, port) or (ip, port, name), as shown and logged: "ip",
+    or "ip:port" off the standard port (e.g. the MUSE in a Soundweb OMNI)."""
+    ip, port = key[:2]
+    return ip if port == HCONTROL_PORT else f"{ip}:{port}"
 
 
-class ControllerAPI:
-    """JSON-RPC on a controller's WebSocket (wss://<ip>/api/rpc, else
-    ws://<ip>:80/api/rpc), as used by the MUSE VS Code Extension."""
-
-    def __init__(self, ip):
-        self.ip = ip
-        self._id = 0
-        self.sock, self.reader = self._connect()
-
-    def _connect(self):
-        errors = []
-        for port, tls in API_PORTS:
-            sock = None
-            try:
-                sock = socket.create_connection((self.ip, port), timeout=CONTROLLER_TIMEOUT_S)
-                if tls:
-                    context = ssl.create_default_context()
-                    context.check_hostname = False
-                    context.verify_mode = ssl.CERT_NONE  # controllers use a self-signed certificate
-                    sock = context.wrap_socket(sock, server_hostname=self.ip)
-                reader = sock.makefile("rb")
-                key = base64.b64encode(os.urandom(16)).decode()
-                sock.sendall((
-                    f"GET {API_PATH} HTTP/1.1\r\nHost: {self.ip}\r\n"
-                    "Upgrade: websocket\r\nConnection: Upgrade\r\n"
-                    f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
-                ).encode())
-                status = reader.readline().decode(errors="replace").strip()
-                if " 101 " not in f"{status} ":
-                    raise ConnectionError(f"WebSocket refused: {status!r}")
-                while reader.readline() not in (b"\r\n", b""):
-                    pass  # skip the rest of the response headers
-                return sock, reader
-            except OSError as exc:
-                errors.append(f"port {port}: {exc}")
-                if sock is not None:
-                    sock.close()
-        raise ConnectionError("; ".join(errors))
-
-    def close(self):
-        self.reader.close()
-        self.sock.close()
-
-    def call(self, method, params=()):
-        """The result of one JSON-RPC call."""
-        self._id += 1
-        request = {"jsonrpc": "2.0", "method": method, "id": self._id, "params": list(params)}
-        ws_send(self.sock, json.dumps(request).encode())
-        while True:
-            reply = json.loads(ws_receive(self.reader))
-            if reply.get("id") in (self._id, str(self._id)):
-                if "error" in reply:
-                    raise ConnectionError(f"{method} failed: {reply['error']}")
-                return reply.get("result")
-
-
-def ws_send(sock, payload):
-    """Send one WebSocket text frame (client frames must be masked)."""
-    mask = os.urandom(4)
-    length = len(payload)
-    if length < 126:
-        header = struct.pack("!BB", 0x81, 0x80 | length)
-    elif length < 0x10000:
-        header = struct.pack("!BBH", 0x81, 0x80 | 126, length)
-    else:
-        header = struct.pack("!BBQ", 0x81, 0x80 | 127, length)
-    sock.sendall(header + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(payload)))
-
-
-def ws_receive(reader):
-    """Read one WebSocket message (text or binary, possibly fragmented)."""
-    def read(n):
-        data = reader.read(n)
-        if len(data) < n:
+def _read_line(sock):
+    """One reply line, read a byte at a time: nothing past it may be buffered
+    on a connection that may still switch to TLS."""
+    line = b""
+    while not line.endswith(b"\n"):
+        data = sock.recv(1)
+        if not data:
             raise ConnectionError("connection closed")
-        return data
+        line += data
+    return line
 
-    message = b""
-    while True:
-        first, second = read(2)
-        length = second & 0x7F
-        if length == 126:
-            length = struct.unpack("!H", read(2))[0]
-        elif length == 127:
-            length = struct.unpack("!Q", read(8))[0]
-        payload = read(length)
-        opcode = first & 0x0F
-        if opcode == 8:
-            raise ConnectionError("connection closed by controller")
-        if opcode in (0, 1, 2):  # continuation, text, binary (MUSE sends binary)
-            message += payload
-            if first & 0x80:  # final fragment
-                return message
-        # Ping/pong frames are ignored.
+
+def _start_tls(sock, ip):
+    """Switch an HControl connection to TLS (secure HControl): starttls, then
+    the TLS handshake on the same connection. Controllers use self-signed or
+    privately issued certificates, so the certificate is not verified.
+
+    Raises StartTLSUnsupported if the device answers starttls with anything
+    but an empty @starttls, closes the connection or doesn't answer. Once
+    starttls is accepted, a failed handshake is an ordinary error.
+    """
+    sock.sendall(STARTTLS_REQUEST)
+    try:
+        line = _read_line(sock)
+    except OSError as exc:  # closed, reset or timed out
+        raise StartTLSUnsupported(f"no reply to starttls ({exc})") from exc
+    # MUSE replies "@starttls ", BSS OMNI "@starttls {}"; anything else is a refusal.
+    prefix, _, body = line.strip().partition(b" ")
+    try:
+        accepted = prefix == b"@starttls" and (not body or "error" not in json.loads(body))
+    except ValueError:
+        accepted = False
+    if not accepted:
+        raise StartTLSUnsupported(f"starttls refused: {line.strip().decode(errors='replace')[:200]}")
+    context = ssl.create_default_context()
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    return context.wrap_socket(sock, server_hostname=ip)
+
+
+def hcontrol_list(ip, port=HCONTROL_PORT, secure=True):
+    """A controller's list over HControl on TCP: ([{"ip", "realIP",
+    "name", "classname", ...}, ...], secure), the devices it can see and the
+    endpoints it hosts, and whether the connection used TLS.
+
+    Secure HControl first: starttls, then everything over TLS. If the device
+    doesn't support it (StartTLSUnsupported), it is asked again over plain
+    HControl on a new connection. With secure=False, plain HControl straight away.
+
+    disco is sent first: without it, hosted endpoints are usually listed
+    without their network fields. HControl is lockstep, so each reply is
+    awaited before the next request.
+    """
+    sock = socket.create_connection((ip, port), timeout=CONTROLLER_TIMEOUT_S)
+    try:
+        if secure:
+            try:
+                sock = _start_tls(sock, ip)
+            except StartTLSUnsupported as exc:
+                logging.info(
+                    "Controller %s does not support secure HControl (%s): using plain HControl",
+                    describe((ip, port)), exc,
+                )
+                sock.close()
+                sock = socket.create_connection((ip, port), timeout=CONTROLLER_TIMEOUT_S)
+                secure = False
+
+        with sock.makefile("rb") as reader:
+            def request(message, reply_prefix):
+                sock.sendall(message)
+                while True:
+                    line = reader.readline()
+                    if not line:
+                        raise ConnectionError("connection closed")
+                    if line.startswith(reply_prefix):
+                        reply = json.loads(line[len(reply_prefix):])
+                        if "error" in reply:  # e.g. "unsecure traffic not allowed"
+                            raise ConnectionError(f"{reply_prefix.decode().strip()} refused: {reply['error']}")
+                        return reply
+
+            request(DISCO_REQUEST, b"@disco ")
+            reply = request(LIST_REQUEST, b"@list ")
+        return [e for e in reply.get("endpoints") or [] if isinstance(e, dict)], secure
+    finally:
+        sock.close()
 
 
 class Discovery:
@@ -387,72 +385,115 @@ class Discovery:
     Each device keeps the number it was first given, so numbers never shift
     while someone is typing one. on_event(kind, number, info, changes) is
     called with kind "+" (discovered), "~" (changed) or "-" (disconnected:
-    stopped responding).
+    stopped responding). on_network() is called after the listeners were
+    re-bound because the network changed (self.interfaces is then current).
 
     With local=True, discovery is broadcast on every local interface as well
-    as sent to targets. Devices listed by controllers are added as targets
-    while running, and the endpoints controllers host are added as devices.
-    credentials (user, password) log in to controllers that refuse the
-    HControl list, by default from $HCONTROL_USER and $HCONTROL_PASSWORD, else
-    admin with the factory default password. With children=False the
-    endpoints controllers host are left out, and controllers are not logged in to.
+    as sent to targets, [(ip, port), ...]. Devices listed by controllers are
+    added as targets while running, and the endpoints controllers host are
+    added as devices. Controllers are asked over secure HControl (starttls),
+    else plain HControl if they don't support it. With children=False the
+    endpoints controllers host are left out.
+
+    Devices are keyed by (ip, port), the address discovery is sent to; the
+    endpoints a controller hosts by its (ip, port) and their name.
     """
 
-    def __init__(self, targets=(), on_event=None, interval_s=DISCOVERY_INTERVAL_S, local=True, credentials=None,
-                 children=True):
+    def __init__(self, targets=(), on_event=None, interval_s=DISCOVERY_INTERVAL_S, local=True, children=True,
+                 on_network=None):
         self.targets = list(targets)  # unicast/extra targets
         self.local = local            # broadcast on every local interface
         self.children = children      # show the endpoints controllers host
         self.interfaces = []          # local_interfaces() broadcast on, once started
         self.interval_s = interval_s  # pause between the end of one round and the next
         self.on_event = on_event or (lambda *args: None)
+        self.on_network = on_network or (lambda: None)
         self._replies = 0       # replies received, to spot silent rounds
         self.lock = threading.Lock()
-        self.devices = {}    # ip -> merged reply
-        self.last_seen = {}  # ip -> monotonic time
-        self.numbers = {}    # ip -> number (kept when a device goes away)
-        self.announced = set()  # ips reported with "+" and not yet "-"
-        self.routers = set()    # controllers currently replying
+        self.devices = {}    # key -> merged reply
+        self.last_seen = {}  # key -> monotonic time
+        self.numbers = {}    # key -> number (kept when a device goes away)
+        self.announced = set()  # keys reported with "+" and not yet "-"
+        self.routers = set()    # keys of controllers currently replying
         self.rounds = 0         # rounds completed (sent and paused after)
         self._router_failing = set()  # controllers whose last device list request failed
-        self.credentials = credentials or env_credentials()
-        self._login_failed = set()    # controllers that refused the credentials: not tried again
+        self._plain = set()           # controllers without secure HControl: asked over plain HControl
         self._sockets = []      # (socket, targets sent from it)
         self._by_local_ip = {}  # local ip -> (socket, targets sent from it)
-        self._target_ips = {ip for ip, _ in targets}
-        self._via = {}          # ip -> controller ip whose list added it as a target
+        self._unicast = list(self.targets)    # targets and those added since, in order
+        self._target_set = set(self.targets)  # every (ip, port) discovery is sent to
+        self._network = None    # network_state() when last bound
+        self._via = {}          # key -> key of the controller whose list added it as a target
         self._targets_lock = threading.Lock()
         self._stop = threading.Event()
 
     def start(self):
-        # 255.255.255.255 from every interface, as the MUSE VS Code Extension
-        # does, plus the interface's own broadcast address where it has one:
-        # macOS and Linux route 255.255.255.255 by the default route, whichever
-        # address the socket is bound to.
-        by_local_ip = {}
-        self.interfaces = broadcast_interfaces() if self.local else []
-        for _, address, broadcast, _ in self.interfaces:
-            targets = [(BROADCAST, HCONTROL_PORT)]
+        self._network = network_state()
+        self._bind(initial=True)
+        threading.Thread(target=self._poll, daemon=True).start()
+
+    def _bind(self, initial=False):
+        """Open the listeners for the network as it is now, replacing any open
+        ones (each new one is bound before the old ones close, so no reply is
+        missed). Re-run when the network changes, and when no device has
+        replied for a while (see SILENT_ROUNDS).
+
+        One listener on each local interface address, sending the broadcasts
+        (with local=True) and the unicast targets routed through it: replies
+        come back to the address that reached the device. 255.255.255.255 is
+        sent from every interface, as the MUSE VS Code Extension does, plus the
+        interface's own broadcast address where it has one: macOS and Linux
+        route 255.255.255.255 by the default route, whichever address the
+        socket is bound to. A target with no route now is tried again at the
+        next re-bind.
+
+        Devices also announce themselves with disco requests to their subnet's
+        broadcast address (e.g. the MUSE in a Soundweb OMNI, from port 54197).
+        On macOS and Linux a socket bound to the interface's own address
+        doesn't receive those, so there is a listener on each broadcast address
+        too; it receives broadcasts only, so replies still reach the others.
+        Windows delivers broadcasts to those already.
+
+        A listener that can't be opened stops start() (initial=True); later it
+        is logged and left out.
+        """
+        interfaces = broadcast_interfaces() if self.local else []
+        plan = {}  # local ip -> targets sent from it
+        for _, address, broadcast, _ in interfaces:
+            targets = plan.setdefault(address, [(BROADCAST, HCONTROL_PORT)])
             if broadcast and broadcast != BROADCAST:
                 targets.append((broadcast, HCONTROL_PORT))
-            by_local_ip[address] = targets
-            self._target_ips.update(ip for ip, _ in targets)
             logging.info("Broadcasting on %s to %s", address, ", ".join(ip for ip, _ in targets))
+        if sys.platform != "win32":
+            for _, _, broadcast, _ in interfaces:
+                if broadcast and broadcast != BROADCAST:
+                    plan.setdefault(broadcast, [])
 
-        # Replies come back to this machine's address on the interface used to
-        # reach each target, so listen there. Look it up once per /24 to keep
-        # start-up quick for large ranges.
-        route_cache = {}
-        for target in self.targets:
-            subnet = target[0].rsplit(".", 1)[0]
-            if subnet not in route_cache:
-                route_cache[subnet] = local_ip_for(target)
-            by_local_ip.setdefault(route_cache[subnet], []).append(target)
+        with self._targets_lock:
+            routes = {}  # looked up once per /24, to keep it quick for large ranges
+            for target in self._unicast:
+                subnet = target[0].rsplit(".", 1)[0]
+                if subnet not in routes:
+                    try:
+                        routes[subnet] = local_ip_for(target)
+                    except OSError as exc:  # e.g. "Network is unreachable"
+                        logging.info("No route to %s now (%s): tried again when the network changes", subnet, exc)
+                        routes[subnet] = None
+                if routes[subnet]:
+                    plan.setdefault(routes[subnet], []).append(target)
 
-        for local_ip, targets in by_local_ip.items():
-            self._listen(local_ip, targets)
-
-        threading.Thread(target=self._poll, daemon=True).start()
+            old, self._sockets, self._by_local_ip = self._sockets, [], {}
+            for local_ip, targets in plan.items():
+                self._target_set.update(targets)
+                try:
+                    self._listen(local_ip, targets)
+                except RuntimeError as exc:
+                    if initial:
+                        raise
+                    logging.warning("%s", exc)
+            for sock, _ in old:
+                sock.close()
+        self.interfaces = interfaces
 
     def _listen(self, local_ip, targets):
         sock = open_listener(local_ip)
@@ -469,7 +510,7 @@ class Discovery:
     def snapshot(self):
         """[(number, info), ...] of announced devices, in number order."""
         with self.lock:
-            rows = [(self.numbers[ip], dict(self.devices[ip])) for ip in self.announced]
+            rows = [(self.numbers[key], dict(self.devices[key])) for key in self.announced]
         return sorted(rows, key=lambda row: row[0])
 
     def find_mac(self, mac):
@@ -481,6 +522,12 @@ class Discovery:
     def _poll(self):
         silent_rounds = 0
         while not self._stop.is_set():
+            network = network_state()
+            if network != self._network:
+                self._network = network
+                logging.info("Network changed: re-binding the listeners")
+                self._bind()
+                self.on_network()
             # Ask controllers for their device lists first, so devices that
             # came online behind them are sent discovery in this round.
             self._query_controllers()
@@ -508,50 +555,51 @@ class Discovery:
                 expected = bool(self.devices)
             silent_rounds = silent_rounds + 1 if self._replies == replies and expected else 0
             if silent_rounds == SILENT_ROUNDS:
-                self._reopen_listeners()
+                # Done silently: devices restarting or going offline also cause
+                # it, and re-binding is harmless then.
+                logging.info("No replies from any device for %d rounds: re-binding the listeners", SILENT_ROUNDS)
+                self._bind()
             self._expire()
             self.rounds += 1
 
     def _receive(self, sock):
         while not self._stop.is_set():
             try:
-                data, (addr, _) = sock.recvfrom(65535)
+                data, (addr, source_port) = sock.recvfrom(65535)
             except OSError:
                 return  # socket closed by stop()
 
             text = data.decode("utf-8", errors="replace").strip()
-            if not text.startswith("@disco "):
-                continue  # our own broadcast echoed back, or other traffic
-
+            command, _, body = text.partition(" ")
+            if command not in ("disco", "@disco"):
+                continue  # other traffic
             try:
-                info = json.loads(text[len("@disco "):])
-            except json.JSONDecodeError:
-                logging.warning("Unparseable discovery reply from %s: %s", addr, text)
+                info = json.loads(body)
+                if not isinstance(info, dict):
+                    raise ValueError("not an object")
+            except ValueError:
+                logging.warning("Unparseable discovery message from %s: %s", addr, text)
                 continue
 
-            logging.debug("Discovery <- %s: %s", addr, text)
+            if command == "disco":
+                # A device's own disco request, e.g. broadcast by the MUSE in a
+                # Soundweb OMNI from its HControl port with "replyport". One off
+                # the standard port is sent discovery there. Those on the
+                # standard port already reply to the broadcast (and include
+                # other HControl tools): left alone.
+                port = info.get("replyport") or source_port
+                if port != HCONTROL_PORT:
+                    self._add_target((addr, port), reason="from its own announcement")
+                continue
+
+            logging.debug("Discovery <- %s:%s: %s", addr, source_port, text)
             self._replies += 1
-            self._update(info.get("ip") or addr, info)
+            # The HControl port the device reports, else the one it replied from.
+            if not isinstance(info.get("port"), int):
+                info["port"] = source_port
+            self._update((info.get("ip") or addr, info["port"]), info)
 
-    def _reopen_listeners(self):
-        """Bind every listener afresh, making it the most recent bind again.
-        Done silently: devices restarting or going offline also cause it, and
-        re-opening is harmless then."""
-        logging.info("No replies from any device for %d rounds: re-opening the listeners", SILENT_ROUNDS)
-        with self._targets_lock:
-            for i, (old, targets) in enumerate(self._sockets):
-                local_ip = old.getsockname()[0]
-                try:
-                    new = open_listener(local_ip)  # bound before the old one closes
-                except RuntimeError as exc:
-                    logging.warning("Re-opening listener on %s failed: %s", local_ip, exc)
-                    continue
-                self._sockets[i] = (new, targets)
-                self._by_local_ip[local_ip] = (new, targets)
-                threading.Thread(target=self._receive, args=(new,), daemon=True).start()
-                old.close()
-
-    def _update(self, ip, info):
+    def _update(self, key, info):
         # Every device is announced on its first reply; fields it doesn't
         # report are shown as "-". Other HControl tools on this machine share
         # the port, so replies to their (shorter) requests arrive too: merge
@@ -563,22 +611,20 @@ class Discovery:
         with self.lock:
             if self._stop.is_set():
                 return
-            self.last_seen[ip] = time.monotonic()
-            old = self.devices.setdefault(ip, {})
+            self.last_seen[key] = time.monotonic()
+            old = self.devices.setdefault(key, {})
             changes = {
                 k: (old.get(k), info[k])
                 for k in WATCHED_FIELDS
                 if k in info and (old.get(k) or "") != (info[k] or "")
             }
             old.update(info)
-            if ip in self._via:
-                old["via"] = self._via[ip]
-            if ip in self._login_failed:
-                old["loginfailed"] = True
-            number = self.numbers.setdefault(ip, len(self.numbers) + 1)
+            if key in self._via:
+                old["via"] = self._via[key]
+            number = self.numbers.setdefault(key, len(self.numbers) + 1)
 
-            if ip not in self.announced:
-                self.announced.add(ip)
+            if key not in self.announced:
+                self.announced.add(key)
                 event = ("+", number, dict(old), None)
             elif changes:
                 event = ("~", number, dict(old), changes)
@@ -586,138 +632,97 @@ class Discovery:
                 event = None
 
             new_router = (
-                old.get("mode") in CONTROLLER_MODES and not old.get("hosted") and ip not in self.routers
+                old.get("mode") in CONTROLLER_MODES and not old.get("hosted") and key not in self.routers
             )
             if new_router:
-                self.routers.add(ip)
+                self.routers.add(key)
 
         if event:
             # The log file keeps the full row, timestamped by the logger.
             logging.info("Discovery %s%s", format_line(*event[:3]), f"  changes: {event[3]}" if event[3] else "")
             self.on_event(*event)
         if new_router:
-            logging.info("Controller %s discovered", ip)
+            logging.info("Controller %s discovered", describe(key))
             # Don't wait for the next round to fetch its list.
-            threading.Thread(target=self._query_controller, args=(ip,), daemon=True).start()
+            threading.Thread(target=self._query_controller, args=(key,), daemon=True).start()
+            if info.get("mode") == "controller":  # a Soundweb OMNI: look for its MUSE
+                self._add_target((key[0], OMNI_MUSE_PORT), reason=f"for the MUSE in Soundweb OMNI {describe(key)}")
 
     def _query_controllers(self):
         """Fetch every known controller's device list, in parallel."""
         with self.lock:
             routers = list(self.routers)
-        threads = [threading.Thread(target=self._query_controller, args=(ip,), daemon=True) for ip in routers]
+        threads = [threading.Thread(target=self._query_controller, args=(key,), daemon=True) for key in routers]
         for thread in threads:
             thread.start()
         for thread in threads:
             thread.join()
 
-    def _query_controller(self, ip):
+    def _query_controller(self, key):
         """Add the devices a controller lists as targets, and the endpoints it
-        hosts as devices: from its HControl list, else from its API."""
+        hosts (those at its own address and port) as devices, from its
+        HControl list: secure HControl, else plain. A Soundweb OMNI and its
+        MUSE share an address, on different ports, and list each other."""
         try:
-            try:
-                entries = hcontrol_list(ip)
-                hosted = [e for e in entries if ip in (e.get("ip"), e.get("realIP"))]
-                addresses = [e.get("realIP") or e.get("ip") for e in entries if e not in hosted]
-            except (OSError, ValueError) as exc:
-                try:
-                    addresses, hosted = self._query_api(ip)
-                except (OSError, ValueError) as api_exc:
-                    raise ConnectionError(f"HControl: {exc}; API: {api_exc}") from api_exc
-            for address in addresses:
-                self._add_target(address, ip)
-            if self.children:
-                for entry in hosted:
-                    self._update_hosted(ip, entry)
-            self._router_failing.discard(ip)
+            entries, secure = hcontrol_list(*key, secure=key not in self._plain)
+            if not secure:
+                self._plain.add(key)  # logged by hcontrol_list
+            for entry in entries:
+                port = entry.get("port")
+                entry_key = (entry.get("realIP") or entry.get("ip"), port if isinstance(port, int) else HCONTROL_PORT)
+                if entry_key != key:
+                    self._add_target(entry_key, via=key)
+                elif self.children and entry.get("name"):
+                    self._update_hosted(key, entry)
+            self._router_failing.discard(key)
         except (OSError, ValueError, RuntimeError) as exc:
-            if ip not in self._router_failing:  # log once until it works again
-                logging.info("Device list from controller %s failed: %s", ip, exc)
-            self._router_failing.add(ip)
+            if key not in self._router_failing:  # log once until it works again
+                logging.info("Device list from controller %s failed: %s", describe(key), exc)
+            self._router_failing.add(key)
 
-    def _query_api(self, ip):
-        """([addresses], [hosted endpoints]) from a controller's API, for
-        controllers that refuse the HControl list. Logs in first; "devices"
-        (hosted endpoints) needs the login, "discovered" doesn't (yet)."""
-        api = ControllerAPI(ip)
-        try:
-            logged_in = False
-            if self.children and ip not in self._login_failed:
-                result = api.call("system_auth", self.credentials) or {}
-                logged_in = result.get("status") == 0
-                if not logged_in:
-                    self._login_failed.add(ip)  # don't risk locking the account
-                    logging.warning(
-                        "Login to controller %s as %r failed (%s): its child devices are not listed",
-                        ip, self.credentials[0], result.get("reason") or result,
-                    )
-                    self._mark_login_failed(ip)
-
-            discovered = api.call("discovered") or []
-            addresses = [e.get("realIP") for e in discovered if isinstance(e, dict)]
-
-            hosted = []
-            if logged_in:
-                result = api.call("devices", [False]) or {}
-                if result.get("code") == 0:
-                    # Only these fields: an instance's "config" can hold passwords.
-                    hosted = [
-                        {
-                            "name": d.get("instanceId"),
-                            "classname": d.get("driverId") or "",
-                            "devicestate": "Running" if d.get("online") else "Offline",
-                        }
-                        for d in result.get("value") or [] if isinstance(d, dict)
-                    ]
-                else:
-                    logging.info("Child devices from controller %s failed: %s", ip, result.get("reason") or result)
-            return addresses, hosted
-        finally:
-            api.close()
-
-    def _mark_login_failed(self, ip):
-        """Show "login failed" on a controller's line (a "~" change)."""
-        with self.lock:
-            if ip not in self.devices:
-                return  # lost meanwhile: marked when it is discovered again
-        self._update(ip, {"loginfailed": True})
-
-    def _update_hosted(self, controller_ip, entry):
-        """Show an endpoint a controller hosts as a device, <controller ip>&<name>.
-        It shares the controller's address and doesn't answer discovery, so it is
+    def _update_hosted(self, controller_key, entry):
+        """Show an endpoint a controller hosts as a device. It shares the
+        controller's address and port and doesn't answer discovery, so it is
         seen whenever the controller lists it, and disconnected when it stops doing so."""
-        name = entry.get("name")
-        if not name:
-            return
-        info = dict(entry)
-        info.update(ip=controller_ip, name=name, mac="", via=controller_ip, hosted=True)
+        info = dict(entry, ip=controller_key[0], mac="", via=controller_key, hosted=True)
         # Hosted endpoints report "model":"model", a placeholder: leave it
         # empty. Their classname (Class column) says what they are.
         if info.get("model") == "model":
             info["model"] = ""
-        self._update(f"{controller_ip}&{name}", info)
+        self._update((*controller_key, entry["name"]), info)
 
-    def _add_target(self, ip, controller_ip):
-        """Add a unicast target, unless it's already a target or already replying
-        (devices on the local subnet reply to the broadcast)."""
+    def _add_target(self, target, via=None, reason=None):
+        """Send discovery to target, (ip, port), from now on, unless it's
+        already a target or already replying (devices on the local subnet reply
+        to the broadcast). via is the key of the controller whose list named it;
+        otherwise reason says, for the log, why it is added."""
+        ip, port = target
         try:
             address = ipaddress.IPv4Address(ip)
         except ValueError:
             return
         if address.is_unspecified or address.is_loopback or address.is_multicast or address.is_reserved:
             return  # e.g. "0.0.0.0": nothing to send discovery to
+        if not isinstance(port, int) or not 0 < port < 65536:
+            return
         with self._targets_lock:
             with self.lock:
-                if self._stop.is_set() or ip in self._target_ips or ip in self.devices:
+                if self._stop.is_set() or target in self._target_set or target in self.devices:
                     return
-                self._target_ips.add(ip)
-                self._via[ip] = controller_ip
-            target = (ip, HCONTROL_PORT)
-            local_ip = local_ip_for(target)
-            if local_ip not in self._by_local_ip:
-                self._listen(local_ip, [])
+                self._target_set.add(target)
+                self._unicast.append(target)
+                if via:
+                    self._via[target] = via
+            logging.info("Discovery target %s added %s", describe(target), f"from controller {describe(via)}" if via else reason)
+            try:
+                local_ip = local_ip_for(target)
+                if local_ip not in self._by_local_ip:
+                    self._listen(local_ip, [])
+            except (OSError, RuntimeError) as exc:
+                logging.info("Discovery target %s not reachable now: %s", describe(target), exc)
+                return  # sent from the next re-bind on
             sock, targets = self._by_local_ip[local_ip]
             targets.append(target)
-        logging.info("Discovery target %s added from controller %s", ip, controller_ip)
         sock.sendto(DISCO_REQUEST, target)  # don't wait for the next round
 
     def _expire(self):
@@ -727,14 +732,14 @@ class Discovery:
         with self.lock:
             if self._stop.is_set():
                 return
-            for ip, seen in list(self.last_seen.items()):
+            for key, seen in list(self.last_seen.items()):
                 if seen < cutoff:
-                    info = self.devices.pop(ip)
-                    del self.last_seen[ip]
-                    self.routers.discard(ip)  # stop querying a lost controller
-                    if ip in self.announced:
-                        self.announced.discard(ip)
-                        gone.append((self.numbers[ip], info))
+                    info = self.devices.pop(key)
+                    del self.last_seen[key]
+                    self.routers.discard(key)  # stop querying a lost controller
+                    if key in self.announced:
+                        self.announced.discard(key)
+                        gone.append((self.numbers[key], info))
 
         for number, info in gone:
             logging.info("Discovery %s", format_line("-", number, info))
@@ -796,46 +801,73 @@ class Console:
                 self.held.clear()
 
 
-# Same layout as format_line(): mark, number, then the device columns
-# (Firmware is the firmware version). With --timestamps, TIME_HEADER goes in
-# front (see format_event). Name is wide enough for the longest
-# HControl device name a Dante device allows (31 characters). The last column
-# (notes, see format_line) has no heading.
-LOG_HEADER = (
-    f"{' '} {'#':>3}  {'IP Address':<15} "
-    f"{'Name':<31} {'Model':<15} {'Class':<28} {'MAC Address':<17} {'Serial Number':<17} "
-    f"{'Firmware':<12} Status"
-)
+# The device columns, in their default order: the name --columns takes, then
+# the heading, the width and the info field shown. A longer value isn't cut:
+# it pushes the rest of its line along. Name is wide enough for the longest
+# HControl device name a Dante device allows (31 characters).
+COLUMNS = {
+    "ip": ("IP Address", 15, "ip"),
+    "name": ("Name", 31, "name"),
+    "model": ("Model", 23, "model"),
+    "class": ("Class", 28, "classname"),
+    "mac": ("MAC Address", 17, "mac"),
+    "serial": ("Serial Number", 17, "serialnumber"),
+    "firmware": ("Firmware", 12, "version"),
+    "status": ("Status", 12, "devicestate"),
+}
+# On screen Class and Status are left out unless --columns asks for them
+# (Status is nearly always "Running"), to save width; the log file has every
+# column.
+SCREEN_COLUMNS = tuple(c for c in COLUMNS if c not in ("class", "status"))
 
 
-def format_line(mark, number, d):
+def _row(mark, number, values, columns, notes=""):
+    cells = [f"{mark} {number:>3} "]
+    cells += [f"{value:<{COLUMNS[c][1]}}" for c, value in zip(columns, values)]
+    return " ".join(cells + [notes]).rstrip()
+
+
+def format_header(columns=tuple(COLUMNS)):
+    """The heading line for format_line()'s columns. The last column (notes)
+    has no heading."""
+    return _row(" ", "#", [COLUMNS[c][0] for c in columns], columns)
+
+
+# The heading of the log file's lines (every column). With --timestamps,
+# TIME_HEADER goes in front (see format_event).
+LOG_HEADER = format_header()
+
+
+def format_line(mark, number, d, columns=tuple(COLUMNS)):
     """One output line: + (discovered) / ~ (changed) / - (disconnected), then the
-    device. No time: format_event() adds it with --timestamps, and the log file
-    timestamps every line.
+    device's columns (all by default; see COLUMNS). No time: format_event() adds
+    it with --timestamps, and the log file timestamps every line.
 
     Missing or empty fields (e.g. MAC address and serial number of an
     uninitialised unit) show as "-". Status is the device's devicestate.
-    The last column holds notes, empty if there are none: "via <ip>" for a
-    device found through that controller's device list, "child of <ip>" for
-    an endpoint the controller hosts (a child device; left out with
-    --no-children), and "login failed" for a controller that refused the
-    credentials.
+    The last column holds notes, empty if there are none: "port <port>" for a
+    device whose HControl port isn't the standard one (e.g. the MUSE in a
+    Soundweb OMNI), "via <controller>" for a device found through that
+    controller's device list, "child of <controller>" for an endpoint the
+    controller hosts (a child device; left out with --no-children). The
+    controller is given as describe() shows it.
     """
-    def field(key):
-        return d.get(key) or "-"
-
+    notes = []
+    if not d.get("hosted") and d.get("port", HCONTROL_PORT) != HCONTROL_PORT:
+        notes.append(f"port {d['port']}")
     if d.get("via"):
-        notes = f"child of {d['via']}" if d.get("hosted") else f"via {d['via']}"
-    else:
-        notes = ""
-    if d.get("loginfailed"):
-        notes = f"{notes}, login failed" if notes else "login failed"
-    return (
-        f"{mark} {number:>3}  {field('ip'):<15} "
-        f"{field('name'):<31.31} {field('model'):<15.15} {field('classname'):<28.28} "
-        f"{field('mac'):<17} {field('serialnumber'):<17} {field('version'):<12} "
-        f"{field('devicestate'):<12.12} {notes}"
-    ).rstrip()
+        notes.append(f"{'child of' if d.get('hosted') else 'via'} {describe(d['via'])}")
+    values = [d.get(COLUMNS[c][2]) or "-" for c in columns]
+    return _row(mark, number, values, columns, ", ".join(notes))
+
+
+def fit(line, wrap=False):
+    """line cut at the terminal's width, so it doesn't wrap, ending in "…"
+    where it was cut. Unchanged with wrap, or when output isn't a terminal."""
+    if wrap or not sys.stdout.isatty():
+        return line
+    width = shutil.get_terminal_size().columns - 1  # a full line wraps on some consoles
+    return line if len(line) <= width else line[:width - 1] + "…"
 
 
 # --timestamps: live event lines start with the date and time, in the log
@@ -852,16 +884,17 @@ def timestamp():
     return f"{now:%Y-%m-%d %H:%M:%S},{now.microsecond // 1000:03d}"
 
 
-def format_event(kind, number, info, changes, timestamps=False):
-    line = format_line(kind, number, info)
+def format_event(kind, number, info, changes, timestamps=False, columns=tuple(COLUMNS)):
+    line = format_line(kind, number, info, columns)
     return f"{timestamp()} {line}" if timestamps else line
 
 
-def print_list(rows, timestamps=False):
+def print_list(rows, timestamps=False, columns=SCREEN_COLUMNS, wrap=False):
     """Current devices, without a +/- mark."""
-    print(f"\n{TIME_HEADER if timestamps else ''}{LOG_HEADER}")
+    time_header, time_blank = (TIME_HEADER, TIME_BLANK) if timestamps else ("", "")
+    print("\n" + fit(time_header + format_header(columns), wrap))
     for number, d in rows:
-        print(f"{TIME_BLANK if timestamps else ''}{format_line(' ', number, d)}")
+        print(fit(time_blank + format_line(" ", number, d, columns), wrap))
 
 
 # ----------------------------------------------------------------------
@@ -915,28 +948,35 @@ def scope_lines(discovery, target_specs=()):
     return lines
 
 
-def print_header(console, discovery, target_specs=(), timestamps=False):
+def print_header(console, discovery, target_specs=(), timestamps=False, columns=SCREEN_COLUMNS, wrap=False):
     with console.lock:
         print("\n".join(scope_lines(discovery, target_specs)))
         print("Enter to list devices, Ctrl+C to quit")
-        print_list([], timestamps)
+        print_list([], timestamps, columns, wrap)
         sys.stdout.flush()
 
 
-def interactive(targets=(), interval_s=DISCOVERY_INTERVAL_S, target_specs=(), local=True, credentials=None,
-                children=True, timestamps=False):
+def interactive(targets=(), interval_s=DISCOVERY_INTERVAL_S, target_specs=(), local=True, children=True,
+                timestamps=False, columns=SCREEN_COLUMNS, wrap=False):
     """Discover in the background, logging devices as they are discovered (+),
     change (~) or are disconnected (-). Enter lists the devices currently responding.
-    With timestamps, each event line starts with the time. Returns on Ctrl+C.
+    With timestamps, each event line starts with the time. columns are the
+    device columns shown; long lines are cut at the window edge unless wrap.
+    Returns on Ctrl+C.
     """
     console = Console()
+
+    def network_changed():
+        line = "Network changed: " + scope_lines(discovery)[1].strip()
+        console.notice(f"{timestamp()} {line}" if timestamps else line)
+
     discovery = Discovery(
         targets,
-        on_event=lambda *event: console.notice(format_event(*event, timestamps=timestamps)),
+        on_event=lambda *event: console.notice(fit(format_event(*event, timestamps, columns), wrap)),
         interval_s=interval_s,
         local=local,
-        credentials=credentials,
         children=children,
+        on_network=network_changed,
     )
 
     try:
@@ -947,13 +987,13 @@ def interactive(targets=(), interval_s=DISCOVERY_INTERVAL_S, target_specs=(), lo
         return
 
     try:
-        print_header(console, discovery, target_specs, timestamps)
+        print_header(console, discovery, target_specs, timestamps, columns, wrap)
         console.set_quiet(False)  # prints anything discovered meanwhile
 
         while True:
             console.input()
             with console.lock:
-                print_list(discovery.snapshot(), timestamps)
+                print_list(discovery.snapshot(), timestamps, columns, wrap)
 
     except (KeyboardInterrupt, EOFError):
         # Stop first, so no device line can follow "Quit.".
@@ -967,12 +1007,12 @@ def interactive(targets=(), interval_s=DISCOVERY_INTERVAL_S, target_specs=(), lo
 
 
 def discover_once(targets=(), interval_s=DISCOVERY_INTERVAL_S, local=True, on_start=None, until=None,
-                  credentials=None, children=True):
+                  children=True):
     """Discover for LIST_ROUNDS rounds, or until until(discovery) is true, and
     return the devices found: [(number, info), ...]. on_start(discovery) is
     called once discovery has started."""
     discovery = Discovery(
-        targets, interval_s=interval_s, local=local, credentials=credentials, children=children,
+        targets, interval_s=interval_s, local=local, children=children,
     )
     discovery.start()
     try:
@@ -985,28 +1025,66 @@ def discover_once(targets=(), interval_s=DISCOVERY_INTERVAL_S, local=True, on_st
         discovery.stop()
 
 
-def list_once(targets=(), interval_s=DISCOVERY_INTERVAL_S, target_specs=(), local=True, credentials=None,
-              children=True):
+def list_once(targets=(), interval_s=DISCOVERY_INTERVAL_S, target_specs=(), local=True, children=True,
+              columns=SCREEN_COLUMNS, wrap=False):
     """--list: print what is being discovered, then the devices found. Returns them."""
     rows = discover_once(
         targets, interval_s, local,
         on_start=lambda discovery: print("\n".join(scope_lines(discovery, target_specs)), flush=True),
-        credentials=credentials,
         children=children,
     )
-    print_list(rows)
+    print_list(rows, columns=columns, wrap=wrap)
     return rows
 
 
-def setup_logging(name="hcdiscover"):
-    LOG_DIR.mkdir(exist_ok=True)
-    log_file = LOG_DIR / f"{name}-{datetime.now():%Y%m%d-%H%M%S}.log"
-    logging.basicConfig(
-        filename=log_file,
-        encoding="utf-8",
-        level=logging.INFO,
-        format="%(asctime)s %(levelname)s %(message)s",
-    )
+class LogFileHandler(logging.FileHandler):
+    """A log file that survives its volume becoming unavailable (e.g. a network
+    or removable drive): records that can't be written are dropped without
+    an error, the file is reopened with the next record, and a warning then
+    says from when records are missing. Closing it at exit never raises."""
+
+    def __init__(self, path):
+        super().__init__(path, encoding="utf-8", delay=True)
+        self.unavailable = None  # when writing first failed, until it works again
+
+    def emit(self, record):
+        try:
+            super().emit(record)  # write errors go to handleError; opening errors raise
+        except Exception:
+            self.handleError(record)
+            return
+        if self.unavailable is not None and self.stream is not None:
+            since, self.unavailable = self.unavailable, None
+            self.emit(logging.makeLogRecord({
+                "levelno": logging.WARNING, "levelname": "WARNING",
+                "msg": f"Log file was unavailable from {since:%Y-%m-%d %H:%M:%S}: records until now are missing",
+            }))
+
+    def handleError(self, record):
+        if self.unavailable is None:
+            self.unavailable = datetime.now()
+        stream, self.stream = self.stream, None  # reopened by the next record
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+    def close(self):
+        try:
+            super().close()
+        except (OSError, KeyboardInterrupt):  # unavailable, or Ctrl+C while a write hangs
+            pass
+
+
+def setup_logging(name="hcdiscover", log_dir=LOG_DIR):
+    """Log to a new file in log_dir (default logs/ next to this script). Returns its path."""
+    log_dir = Path(log_dir)
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_file = log_dir / f"{name}-{datetime.now():%Y%m%d-%H%M%S}.log"
+    handler = LogFileHandler(log_file)
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+    logging.basicConfig(level=logging.INFO, handlers=[handler])
     return log_file
 
 
@@ -1048,8 +1126,7 @@ def main():
     p.add_argument(
         "--no-children",
         action="store_true",
-        help="leave out child devices: the endpoints a controller hosts (shown as \"child of <ip>\"); "
-             "controllers are then not logged in to",
+        help="leave out child devices: the endpoints a controller hosts (shown as \"child of <ip>\")",
     )
     p.add_argument(
         "--timestamps",
@@ -1057,26 +1134,35 @@ def main():
         help="start each live event line (+, ~, -) with the date and time, as in the log file",
     )
     p.add_argument(
-        "--user",
-        metavar="USER",
-        help=f"user to log in to controllers with (default $HCONTROL_USER, else {DEFAULT_USER})",
+        "--columns",
+        default=",".join(SCREEN_COLUMNS),
+        metavar="LIST",
+        help=f"the device columns to show, comma-separated, in that order: any of {', '.join(COLUMNS)} "
+             f"(default: all but class and status). The log file always has every column.",
     )
     p.add_argument(
-        "--password",
-        metavar="PASSWORD",
-        help="password to log in to controllers that refuse the HControl device list (insecure HControl "
-             "disabled), to list them through their web API (default $HCONTROL_PASSWORD, which keeps it "
-             "out of the shell history, else the factory default)",
+        "--wrap",
+        action="store_true",
+        help="let lines wider than the window wrap, instead of cutting them at its edge",
+    )
+    p.add_argument(
+        "--log",
+        nargs="?",
+        const=LOG_DIR,
+        metavar="DIR",
+        help="also write a log file, with every event and what discovery did, in DIR "
+             "(default: logs/ next to hcdiscover.py); without --log nothing is written",
     )
     args = p.parse_args()
-
-    env_user, env_password = env_credentials()
-    credentials = (args.user or env_user, args.password or env_password)
 
     if args.list and args.timestamps:
         p.error("--timestamps applies to live output, not --list")
     if args.interval < 1:
         p.error("--interval must be at least 1 second")
+    columns = tuple(filter(None, (c.strip().lower() for c in args.columns.split(","))))
+    unknown = [c for c in columns if c not in COLUMNS]
+    if unknown or not columns:
+        p.error(f"--columns: unknown {', '.join(unknown) or 'empty list'}; choose from {', '.join(COLUMNS)}")
 
     try:
         extra = list(dict.fromkeys(a for spec in args.target for a in expand_addresses(spec)))
@@ -1090,21 +1176,26 @@ def main():
     targets = [(addr, HCONTROL_PORT) for addr in extra]
     local = not args.no_local
 
-    log_file = setup_logging()
+    if args.log:
+        log_file = setup_logging(log_dir=args.log)
+    else:
+        log_file = None
+        logging.getLogger().addHandler(logging.NullHandler())  # nothing logged, not even to the screen
     logging.info(
         "Discovery targets: %s%d addresses, interval %gs",
         "broadcast + " if local else "", len(extra), args.interval,
     )
 
     if args.list:
-        list_once(targets, args.interval, args.target, local, credentials, children=not args.no_children)
-        return 0
-
-    interactive(
-        targets, interval_s=args.interval, target_specs=args.target, local=local, credentials=credentials,
-        children=not args.no_children, timestamps=args.timestamps,
-    )
-    print(f"Log: {log_file}")
+        list_once(targets, args.interval, args.target, local, children=not args.no_children,
+                  columns=columns, wrap=args.wrap)
+    else:
+        interactive(
+            targets, interval_s=args.interval, target_specs=args.target, local=local,
+            children=not args.no_children, timestamps=args.timestamps, columns=columns, wrap=args.wrap,
+        )
+    if log_file:
+        print(f"Log: {log_file}")
     return 0
 
 
