@@ -1,5 +1,6 @@
 __pycache__/
 *.pyc
 logs/
+logs.nosync/
 .DS_Store
 docs/

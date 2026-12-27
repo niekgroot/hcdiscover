@@ -210,7 +210,7 @@ If a device does not appear, check that:
 - Python is allowed through the firewall. Discovery replies arrive as incoming UDP on port 4197; allow the prompt from macOS or Windows Defender Firewall if one appears;
 - no other program is listening on UDP port 4197, such as Packet Sender's UDP server.
 
-To keep a log, add `--log`. Each run then writes a new log file under `logs/` next to `hcdiscover.py`, for example `logs/hcdiscover-20261207-123515.log`, or in another directory given as `--log DIR`. Its path is shown on the last line when the tool exits. The log records every event, where discovery was broadcast, the controllers found, the devices added from their lists, and controllers whose list could not be fetched, with the reason. If the log file's drive becomes unavailable while the tool runs, discovery carries on: events in the meantime are not logged, and when the drive is back the log continues with a line saying from when events are missing.
+To keep a log, add `--log`. Each run then writes a new log file under `logs.nosync/` next to `hcdiscover.py` (the `.nosync` ending keeps it out of iCloud Drive on a Mac; on Windows and Linux it is an ordinary folder), for example `logs.nosync/hcdiscover-20261207-123515.log`, or in another directory given as `--log DIR`. Its path is shown on the last line when the tool exits. The log records every event, where discovery was broadcast, the controllers found, the devices added from their lists, and controllers whose list could not be fetched, with the reason. If the log file's drive becomes unavailable while the tool runs, discovery carries on: events in the meantime are not logged, and when the drive is back the log continues with a line saying from when events are missing.
 
 ## Options
 
@@ -224,6 +224,6 @@ To keep a log, add `--log`. Each run then writes a new log file under `logs/` ne
 | `--timestamps` | Start each live `+`, `~` and `-` line with the date and time, in the same format as the log file. Not with `--list` |
 | `--columns LIST` | The columns to show, comma-separated, in that order: any of `ip`, `name`, `model`, `class`, `mac`, `serial`, `firmware`, `status` (default: all but `class` and `status`) |
 | `--wrap` | Let lines wider than the window wrap, instead of cutting them at its edge |
-| `--log [DIR]` | Also write a log file of every event and what discovery did, in `DIR` (default `logs/` next to `hcdiscover.py`). Without it, nothing is written |
+| `--log [DIR]` | Also write a log file of every event and what discovery did, in `DIR` (default `logs.nosync/` next to `hcdiscover.py`). Without it, nothing is written |
 | `--install` | Make `hcdiscover` a command you can run by name from any terminal (see [Running it from any terminal](#running-it-from-any-terminal)), then exit |
 | `--uninstall` | Remove the command `--install` made, then exit |

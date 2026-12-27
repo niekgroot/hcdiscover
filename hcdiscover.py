@@ -7,7 +7,7 @@ logs them as they are discovered (+), change (~) or are
 disconnected (-, no longer replying). Press Enter to list the devices
 currently responding. With --timestamps, each live event line starts with
 the date and time. With --log, every event is also written, with a
-timestamp, to a log file (by default under logs/ next to this script).
+timestamp, to a log file (by default under logs.nosync/ next to this script).
 
 Can also be imported as a module (Discovery, list_once).
 
@@ -59,7 +59,7 @@ Usage:
   python3 hcdiscover.py --target 172.16.3.0/24 --no-local     # remote site only
   python3 hcdiscover.py --no-children --timestamps            # no child devices; time each event
   python3 hcdiscover.py --columns ip,name,model,firmware      # fewer columns, for a narrow window
-  python3 hcdiscover.py --log                                  # also log to logs/ next to this script
+  python3 hcdiscover.py --log                                  # also log to logs.nosync/ next to this script
 
 --target addresses are sent discovery in addition to the local broadcasts
 (unless --no-local); devices on other subnets reply to this machine's address.
@@ -146,7 +146,7 @@ DISCO_REQUEST = ("disco " + json.dumps({"params": DISCO_PARAMS}, separators=(","
 # Fields reported as changes ("~" notices).
 WATCHED_FIELDS = ("name", "model", "mac", "serialnumber", "version", "devicestate")
 
-LOG_DIR = Path(__file__).parent / "logs"
+LOG_DIR = Path(__file__).parent / "logs.nosync"
 
 
 # ----------------------------------------------------------------------
@@ -1079,7 +1079,7 @@ class LogFileHandler(logging.FileHandler):
 
 
 def setup_logging(name="hcdiscover", log_dir=LOG_DIR):
-    """Log to a new file in log_dir (default logs/ next to this script). Returns its path."""
+    """Log to a new file in log_dir (default logs.nosync/ next to this script). Returns its path."""
     log_dir = Path(log_dir)
     log_dir.mkdir(parents=True, exist_ok=True)
     log_file = log_dir / f"{name}-{datetime.now():%Y%m%d-%H%M%S}.log"
@@ -1245,10 +1245,10 @@ def main():
     p.add_argument(
         "--log",
         nargs="?",
-        const=Path(__file__).resolve().parent / "logs",  # the script's own folder, also when run through a link
+        const=Path(__file__).resolve().parent / "logs.nosync",  # the script's own folder, also when run through a link
         metavar="DIR",
         help="also write a log file, with every event and what discovery did, in DIR "
-             "(default: logs/ next to hcdiscover.py); without --log nothing is written",
+             "(default: logs.nosync/ next to hcdiscover.py); without --log nothing is written",
     )
     p.add_argument(
         "--install",
