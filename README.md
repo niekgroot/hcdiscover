@@ -198,6 +198,33 @@ If a controller does not support secure HControl, it is asked over plain HContro
 
 The controller's certificate is not checked, because controllers usually have a self-signed or privately issued certificate. The connection is encrypted, but the tool does not confirm the controller's identity.
 
+## Acting as an HControl router for other tools
+
+With `--proxy`, the tool also acts as an HControl router, the way a MUSE controller does. It answers discovery requests, and lists the devices it has found to any HControl client that asks, such as AVX Manager on another computer. AVX Manager fetches the device list of every router it finds, so through the proxy it also sees devices it can reach but cannot discover itself, for example on other subnets:
+
+```shell
+python hcdiscover.py --target 172.16.3.0/24 --proxy
+```
+
+The header then shows the proxy:
+
+```text
+  Proxy:     router "hcdiscover-studio-mac" on all addresses, port 4197 (secure or plain HControl, self-signed certificate)
+```
+
+and a line appears the first time each client fetches the list, for example `Proxy: 172.16.1.50 fetched the device list (12 devices, secure HControl)`.
+
+What the proxy does and does not do:
+
+- **It lists, it does not relay.** The list gives each device's own address, as controllers list the devices they see. Clients then talk to the devices directly, so they must be able to reach them; no traffic passes through this computer.
+- **Child devices are not listed.** Controllers list only the endpoints they host themselves; a client finds a controller's children by asking that controller, which is in the list. The proxy never lists itself either.
+- **Secure HControl.** Clients can switch the connection to TLS with `starttls`, as with a MUSE. By default the proxy makes a self-signed certificate each time it starts (nothing is stored on disk); to use your own, give `--proxy-cert` (and `--proxy-key` if the key is in a separate file). Plain HControl is accepted too, unless you add `--proxy-tls-only`.
+- **Port.** The proxy uses port 4197. If another program on this computer already serves HControl on TCP port 4197, it uses port 54197 instead, as the MUSE in a Soundweb OMNI does, and says so in the header. Choose another with `--proxy-port`.
+- **Exposure.** Anyone who can reach this computer can fetch the list of devices it has found. To serve only one network, give the addresses to serve on, for example `--proxy 172.16.1.102`.
+- **Other controllers find it too.** A MUSE that discovers devices on the network lists the proxy as a device, as it would any other.
+
+Other HControl tools on the same computer may not receive the proxy's answers to their discovery requests, which are sent to this computer's port 4197; use them from another computer.
+
 ## Other programs using UDP port 4197
 
 Replies always arrive on UDP port 4197. If another program uses that port at the same time (a second copy of this tool, AVX Manager, or the MUSE VS Code Extension), only one of them receives the replies. On macOS that is the program that opened the port most recently.
@@ -227,6 +254,12 @@ To keep a log, add `--log`. Each run then writes a new log file under `logs/` ne
 | `--columns LIST` | The columns to show, comma-separated, in that order: any of `ip`, `name`, `model`, `class`, `mac`, `serial`, `firmware`, `status` (default: all but `class` and `status`) |
 | `--wrap` | Let lines wider than the window wrap, instead of cutting them at its edge |
 | `--log [DIR]` | Also write a log file of every event and what discovery did, in `DIR` (default `logs/` next to `hcdiscover.py`). Without it, nothing is written |
+| `--proxy [ADDRS]` | Also act as an HControl router: answer discovery and list the devices found to clients such as AVX Manager (see [Acting as an HControl router for other tools](#acting-as-an-hcontrol-router-for-other-tools)). Served on every local address, or only on `ADDRS`, comma-separated. Not with `--list` |
+| `--proxy-port PORT` | HControl port for `--proxy` (default 4197, or 54197 if 4197 is in use on this computer) |
+| `--proxy-name NAME` | Device name for `--proxy` (default `hcdiscover-<computer name>`) |
+| `--proxy-cert FILE` | Certificate (PEM) for `--proxy`'s secure HControl, which may include the key. Default: a self-signed certificate made at start |
+| `--proxy-key FILE` | Private key (PEM) for `--proxy-cert`, if it is in a separate file |
+| `--proxy-tls-only` | Make `--proxy` refuse plain HControl, as controllers with insecure HControl turned off do |
 | `--install` | Make `hcdiscover` a command you can run by name from any terminal (see [Running it from any terminal](#running-it-from-any-terminal)), then exit |
 | `--uninstall` | Remove the command `--install` made, then exit |
 | `--version` | Show the version and exit: the date of the last change to the script (from git, else the file's date), and its commit |

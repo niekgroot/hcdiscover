@@ -56,6 +56,14 @@ subnets, every OMNI found is also sent disco on port 54197.
 Devices are keyed by (ip, port), which is also where discovery is sent to
 them; a child device by its controller's (ip, port) and its name.
 
+With --proxy, the tool is also an HControl router, as a MUSE controller is:
+it answers disco requests with its own @disco ("mode":"router"), and on its
+HControl port (TCP 4197, or 54197 if 4197 is in use here) answers disco and
+list {"command":"discovered"}, over secure HControl (starttls) or plain,
+with the devices found. Clients such as AVX Manager fetch the list of every
+router they find, so they also find devices they can reach but not discover
+themselves, such as those on other subnets. See Proxy.
+
 Usage:
   python3 hcdiscover.py                 # discover continuously
   python3 hcdiscover.py --list          # discover and list once, then exit
@@ -69,24 +77,32 @@ Usage:
 --target addresses are sent discovery in addition to the local broadcasts
 (unless --no-local); devices on other subnets reply to this machine's address.
 --timestamps applies to live output only, not --list.
+  python3 hcdiscover.py --target 172.16.3.0/24 --proxy       # list another subnet's devices to AVX Manager
   python3 hcdiscover.py --install       # then type hcdiscover in any terminal
 """
 
 import argparse
+import base64
 import ctypes
 import ctypes.util
+import errno
+import hashlib
 import ipaddress
 import json
 import logging
+import math
 import os
+import secrets
 import shutil
 import socket
 import subprocess
 import ssl
 import sys
+import tempfile
 import threading
 import time
-from datetime import datetime
+import uuid
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 try:
@@ -137,6 +153,9 @@ OMNI_MUSE_PORT = 54197
 # Secure HControl: switches an HControl connection to TLS. Tried first;
 # controllers that don't support it are asked over plain HControl.
 STARTTLS_REQUEST = b"starttls {}\n"
+
+# --proxy: an HControl connection with no request for this long is closed.
+PROXY_IDLE_S = 120
 
 # Fields asked for in every disco request.
 DISCO_PARAMS = [
@@ -420,6 +439,373 @@ def hcontrol_list(ip, port=HCONTROL_PORT, secure=True):
         sock.close()
 
 
+# ----------------------------------------------------------------------
+# Self-signed certificate (secure HControl for --proxy, standard library only)
+# ----------------------------------------------------------------------
+
+
+def _der(tag, content):
+    n = len(content)
+    if n < 0x80:
+        length = bytes([n])
+    else:
+        size = n.to_bytes((n.bit_length() + 7) // 8, "big")
+        length = bytes([0x80 | len(size)]) + size
+    return bytes([tag]) + length + content
+
+
+def _der_int(n):
+    return _der(0x02, n.to_bytes(n.bit_length() // 8 + 1, "big"))  # a leading 0 keeps it positive
+
+
+def _der_oid(dotted):
+    first, second, *rest = map(int, dotted.split("."))
+    body = bytes([40 * first + second])
+    for n in rest:
+        chunk = [n & 0x7F]
+        while n > 0x7F:
+            n >>= 7
+            chunk.append(0x80 | (n & 0x7F))
+        body += bytes(reversed(chunk))
+    return _der(0x06, body)
+
+
+def _der_seq(*parts):
+    return _der(0x30, b"".join(parts))
+
+
+def _probably_prime(n, rounds=40):
+    """Miller-Rabin."""
+    d, r = n - 1, 0
+    while d % 2 == 0:
+        d, r = d // 2, r + 1
+    for _ in range(rounds):
+        x = pow(secrets.randbelow(n - 3) + 2, d, n)
+        if x in (1, n - 1):
+            continue
+        for _ in range(r - 1):
+            x = pow(x, 2, n)
+            if x == n - 1:
+                break
+        else:
+            return False
+    return True
+
+
+_SMALL_PRIMES = [p for p in range(3, 2000, 2) if all(p % q for q in range(3, int(p ** 0.5) + 1, 2))]
+
+
+def _random_prime(bits):
+    while True:
+        n = secrets.randbits(bits) | (3 << (bits - 2)) | 1  # top two bits: p*q has the full length
+        if all(n % p for p in _SMALL_PRIMES) and _probably_prime(n):
+            return n
+
+
+def self_signed_certificate(common_name, days=3650):
+    """A new 2048-bit RSA key and a self-signed certificate for it, both as
+    PEM text: (certificate, key)."""
+    e = 65537
+    while True:
+        p, q = _random_prime(1024), _random_prime(1024)
+        phi = (p - 1) * (q - 1)
+        if p != q and math.gcd(e, phi) == 1:
+            break
+    n, d = p * q, pow(e, -1, phi)
+
+    sha256_rsa = _der_seq(_der_oid("1.2.840.113549.1.1.11"), _der(0x05, b""))
+    name = _der_seq(_der(0x31, _der_seq(_der_oid("2.5.4.3"), _der(0x0C, common_name.encode()))))
+    now = datetime.now(timezone.utc)
+    validity = _der_seq(
+        _der(0x17, (now - timedelta(days=1)).strftime("%y%m%d%H%M%SZ").encode()),
+        _der(0x17, (now + timedelta(days=days)).strftime("%y%m%d%H%M%SZ").encode()),
+    )
+    public_key = _der_seq(
+        _der_seq(_der_oid("1.2.840.113549.1.1.1"), _der(0x05, b"")),
+        _der(0x03, b"\0" + _der_seq(_der_int(n), _der_int(e))),
+    )
+    tbs = _der_seq(
+        _der(0xA0, _der_int(2)),  # version 3
+        _der_int(secrets.randbits(63) | 1),  # serial number
+        sha256_rsa, name, validity, name, public_key,
+    )
+    # PKCS #1 v1.5 signature over the SHA-256 digest.
+    digest_info = bytes.fromhex("3031300d060960864801650304020105000420") + hashlib.sha256(tbs).digest()
+    size = (n.bit_length() + 7) // 8
+    padded = b"\0\1" + b"\xff" * (size - 3 - len(digest_info)) + b"\0" + digest_info
+    signature = pow(int.from_bytes(padded, "big"), d, n).to_bytes(size, "big")
+    certificate = _der_seq(tbs, sha256_rsa, _der(0x03, b"\0" + signature))
+    key = _der_seq(*map(_der_int, (0, n, e, d, p, q, d % (p - 1), d % (q - 1), pow(q, -1, p))))
+
+    def pem(label, der):
+        text = base64.b64encode(der).decode()
+        lines = "\n".join(text[i:i + 64] for i in range(0, len(text), 64))
+        return f"-----BEGIN {label}-----\n{lines}\n-----END {label}-----\n"
+
+    return pem("CERTIFICATE", certificate), pem("RSA PRIVATE KEY", key)
+
+
+# ----------------------------------------------------------------------
+# --proxy: answer HControl discovery as a router listing what was found
+# ----------------------------------------------------------------------
+
+
+class Proxy:
+    """Makes this tool an HControl router, like a MUSE controller: it answers
+    disco requests with its own @disco ("mode":"router"), and on its HControl
+    port (TCP) answers disco and list {"command":"discovered"} with the
+    devices discovery has found, so that clients that find routers by
+    broadcast (AVX Manager) also find devices they can reach but not
+    discover, e.g. on other subnets (--target). Clients then talk to the
+    devices directly: no traffic passes through the proxy.
+
+    Listed are the devices found, each at its own address and HControl port,
+    as controllers list the devices they see. Not listed: the endpoints
+    controllers host (a client finds those by asking the controller, which
+    is listed) and this tool itself.
+
+    Secure HControl (starttls, then TLS on the same connection) uses
+    cert_file/key_file, or a self-signed certificate made at start. Plain
+    HControl is accepted too, unless tls_only. Other commands are answered
+    with an error.
+
+    addresses limits the local addresses served on (default: all). The port
+    is port, else 4197, or OMNI_MUSE_PORT if 4197 is taken on this computer;
+    off 4197, UDP disco requests are taken on that port too.
+    """
+
+    def __init__(self, addresses=(), port=None, name=None, cert_file=None, key_file=None, tls_only=False,
+                 on_client=None):
+        self.addresses = list(addresses)
+        self.requested_port = port
+        self.port = None  # once started
+        self.name = name or f"hcdiscover-{socket.gethostname().split('.')[0]}"
+        self.cert_file, self.key_file = cert_file, key_file
+        self.tls_only = tls_only
+        self.on_client = on_client or (lambda line: None)
+        self.certificate = None  # description, once started
+        self.discovery = None  # set by Discovery
+        mac = uuid.getnode()
+        self.mac = ":".join(f"{mac:012X}"[i:i + 2] for i in range(0, 12, 2))
+        self.guid = str(uuid.uuid5(uuid.NAMESPACE_DNS, f"{self.name}.hcdiscover"))
+        self._tls = None
+        self._servers = []  # listening TCP sockets
+        self._udp = []      # UDP sockets on the port, when it isn't 4197
+        self._clients = set()  # addresses whose first list request was reported
+        self._answered = set()  # addresses whose first disco request was logged
+        self._stop = threading.Event()
+
+    def start(self):
+        self._tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        if self.cert_file:
+            self._tls.load_cert_chain(self.cert_file, self.key_file)
+            self.certificate = f"certificate {self.cert_file}"
+        else:
+            certificate, key = self_signed_certificate(self.name)
+            # load_cert_chain takes files only: written for a moment, then deleted.
+            with tempfile.NamedTemporaryFile("w", suffix=".pem", delete=False) as f:
+                f.write(certificate + key)
+            try:
+                self._tls.load_cert_chain(f.name)
+            finally:
+                os.unlink(f.name)
+            self.certificate = "self-signed certificate"
+
+        ports = [self.requested_port] if self.requested_port else [HCONTROL_PORT, OMNI_MUSE_PORT]
+        for port in ports:
+            try:
+                self._servers = self._open(socket.SOCK_STREAM, port)
+            except OSError as exc:
+                in_use = exc.errno in (errno.EADDRINUSE, getattr(errno, "WSAEADDRINUSE", None))
+                if port == ports[-1] or not in_use:
+                    where = ", ".join(self.addresses) or "this computer"
+                    raise RuntimeError(f"Cannot serve HControl on {where}, TCP port {port} ({exc})") from exc
+                logging.info("Proxy: TCP port %d is in use (%s): trying %d", port, exc, ports[-1])
+                continue
+            self.port = port
+            break
+        if self.port != HCONTROL_PORT:
+            try:
+                self._udp = self._open(socket.SOCK_DGRAM, self.port)
+            except OSError as exc:
+                self.stop()
+                raise RuntimeError(f"Cannot listen on UDP port {self.port} ({exc})") from exc
+        for server in self._servers:
+            server.listen(16)
+            threading.Thread(target=self._accept, args=(server,), daemon=True).start()
+        for sock in self._udp:
+            threading.Thread(target=self._receive, args=(sock,), daemon=True).start()
+        logging.info("Proxy: HControl router %r on %s port %d (%s%s)", self.name,
+                     ", ".join(self.addresses) or "all addresses", self.port, self.certificate,
+                     ", secure HControl only" if self.tls_only else "")
+
+    def _open(self, kind, port):
+        sockets = []
+        try:
+            for address in self.addresses or [""]:
+                sock = socket.socket(socket.AF_INET, kind)
+                sockets.append(sock)
+                if kind == socket.SOCK_STREAM and sys.platform != "win32":
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)  # restart without waiting
+                sock.bind((address, port))
+        except OSError:
+            for sock in sockets:
+                sock.close()
+            raise
+        return sockets
+
+    def stop(self):
+        self._stop.set()
+        for sock in self._servers + self._udp:
+            sock.close()
+
+    def describe(self):
+        """For the header, e.g. "hcdiscover-mac on all addresses, port 4197 (self-signed certificate)"."""
+        return (f"router \"{self.name}\" on {', '.join(self.addresses) or 'all addresses'}, port {self.port} "
+                f"({'secure HControl only' if self.tls_only else 'secure or plain HControl'}, {self.certificate})")
+
+    def serves(self, local_ip):
+        return not self.addresses or local_ip in self.addresses
+
+    def disco_info(self, local_ip):
+        """This tool's @disco, as seen from local_ip."""
+        info = {
+            "ip": local_ip, "port": self.port, "name": self.name, "mode": "router",
+            "classname": "hcdiscover.proxy", "manufacturer": "hcdiscover", "model": "hcdiscover",
+            "family": "hcdiscover", "version": "", "devicestate": "Running", "mac": self.mac,
+            "serialnumber": "", "guid": self.guid, "label": "", "location": "",
+        }
+        try:
+            for _, address, _, network in local_interfaces():
+                if address == local_ip and network is not None:
+                    info["subnetmask"] = str(network.netmask)
+        except (OSError, AttributeError, ValueError):
+            pass
+        return info
+
+    def endpoints(self):
+        """The list: every device found, as the devices reported themselves,
+        at its own address and HControl port."""
+        entries = []
+        for _, info in self.discovery.snapshot():
+            if info.get("hosted"):
+                continue
+            entry = {k: v for k, v in info.items() if k not in ("via", "hosted")}
+            entry["realIP"] = entry.get("ip")
+            if self.discovery.is_self((entry.get("ip"), entry.get("port"))):
+                continue
+            entries.append(entry)
+        return entries
+
+    def answer(self, data, info, addr, reply_from=None):
+        """Answer a UDP disco request with this tool's @disco, unless it is
+        this tool's own request (another HControl tool on this computer sends
+        from the same address and port, so the request itself tells them
+        apart) or came in on an address not served. The reply goes to the
+        requester's replyport, else port 4197, as devices do."""
+        if data.strip() == DISCO_REQUEST.strip():
+            return
+        port = info.get("replyport") if isinstance(info.get("replyport"), int) else HCONTROL_PORT
+        try:
+            local_ip = local_ip_for((addr, port))
+        except OSError:
+            return
+        if not self.serves(local_ip):
+            return
+        reply = ("@disco " + json.dumps(self.disco_info(local_ip), separators=(",", ":")) + "\n").encode()
+        if self.port != HCONTROL_PORT:
+            reply_from = next((s for s in self._udp if s.getsockname()[0] in (local_ip, "0.0.0.0")), None)
+        if reply_from is None:
+            return
+        try:
+            reply_from.sendto(reply, (addr, port))
+        except OSError as exc:
+            logging.debug("Proxy: disco reply to %s:%d failed: %s", addr, port, exc)
+            return
+        if addr not in self._answered:
+            self._answered.add(addr)
+            logging.info("Proxy: answering disco requests from %s", addr)
+
+    def _receive(self, sock):
+        """UDP disco requests on the proxy's own port (off 4197)."""
+        while not self._stop.is_set():
+            try:
+                data, (addr, _) = sock.recvfrom(65535)
+            except OSError:
+                return
+            command, _, body = data.decode("utf-8", errors="replace").strip().partition(" ")
+            if command == "disco":
+                try:
+                    info = json.loads(body) if body else {}
+                except ValueError:
+                    continue
+                if isinstance(info, dict):
+                    self.answer(data, info, addr, sock)
+
+    def _accept(self, server):
+        while not self._stop.is_set():
+            try:
+                conn, (addr, _) = server.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._serve, args=(conn, addr), daemon=True).start()
+
+    def _serve(self, conn, addr):
+        """One HControl connection: an optional starttls first, then disco,
+        list and anything else, one request per line."""
+        conn.settimeout(PROXY_IDLE_S)
+        local_ip = conn.getsockname()[0]
+        secure = False
+        try:
+            line = _read_line(conn)  # unbuffered: the connection may switch to TLS
+            if line.strip().partition(b" ")[0] == b"starttls":
+                conn.sendall(b"@starttls {}\n")
+                conn = self._tls.wrap_socket(conn, server_side=True)
+                secure, line = True, None
+            with conn.makefile("rb") as reader:
+                while not self._stop.is_set():
+                    if line is None:
+                        line = reader.readline()
+                        if not line:
+                            return
+                    reply = self._reply(line, secure, local_ip, addr)
+                    if reply:
+                        conn.sendall(reply)
+                    line = None
+        except (OSError, ValueError) as exc:  # closed, reset, idle, TLS failed
+            logging.debug("Proxy: connection from %s ended: %s", addr, exc)
+        finally:
+            conn.close()
+
+    def _reply(self, line, secure, local_ip, addr):
+        command, _, body = line.decode("utf-8", errors="replace").strip().partition(" ")
+        if not command:
+            return None
+
+        def reply(content):
+            return f"@{command} {json.dumps(content, separators=(',', ':'))}\n".encode()
+
+        try:
+            request = json.loads(body) if body else {}
+        except ValueError:
+            return reply({"error": "invalid JSON"})
+        if self.tls_only and not secure:
+            return reply({"error": "unsecure traffic not allowed"})  # as controllers say it
+        if command == "disco":
+            return reply(self.disco_info(local_ip))
+        if command == "list" and isinstance(request, dict) and request.get("command") == "discovered":
+            endpoints = self.endpoints()
+            if addr not in self._clients:
+                self._clients.add(addr)
+                self.on_client(f"Proxy: {addr} fetched the device list ({len(endpoints)} devices, "
+                               f"{'secure' if secure else 'plain'} HControl)")
+            logging.info("Proxy: list of %d devices sent to %s", len(endpoints), addr)
+            return reply({"endpoints": endpoints, "command": "discovered"})
+        if command == "starttls":
+            return reply({"error": "starttls must be the first request"})
+        return reply({"error": "unsupported command"})
+
+
 class Discovery:
     """Sends disco requests in rounds, pausing between them, and tracks the replies.
 
@@ -438,10 +824,13 @@ class Discovery:
 
     Devices are keyed by (ip, port), the address discovery is sent to; the
     endpoints a controller hosts by its (ip, port) and their name.
+
+    With a Proxy, this tool also answers discovery as an HControl router
+    listing the devices found (see Proxy), and never lists itself.
     """
 
     def __init__(self, targets=(), on_event=None, interval_s=DISCOVERY_INTERVAL_S, local=True, children=True,
-                 on_network=None):
+                 on_network=None, proxy=None):
         self.targets = list(targets)  # unicast/extra targets
         self.local = local            # broadcast on every local interface
         self.children = children      # show the endpoints controllers host
@@ -469,11 +858,26 @@ class Discovery:
         self._vouched = {}      # added target -> monotonic time it was last added, listed or announced
         self._targets_lock = threading.Lock()
         self._stop = threading.Event()
+        self.proxy = proxy
+        self._own = set()  # this computer's addresses, to recognise the proxy
+        if proxy:
+            proxy.discovery = self
 
     def start(self):
         self._network = network_state()
-        self._bind(initial=True)
+        if self.proxy:
+            self.proxy.start()
+        try:
+            self._bind(initial=True)
+        except RuntimeError:
+            if self.proxy:
+                self.proxy.stop()
+            raise
         threading.Thread(target=self._poll, daemon=True).start()
+
+    def is_self(self, key):
+        """Whether a device key, (ip, port), is this tool's own proxy."""
+        return bool(self.proxy and self.proxy.port and key[1] == self.proxy.port and key[0] in self._own)
 
     def _bind(self, initial=False):
         """Open the listeners for the network as it is now, replacing any open
@@ -497,9 +901,17 @@ class Discovery:
         too; it receives broadcasts only, so replies still reach the others.
         Windows delivers broadcasts to those already.
 
+        With a proxy, disco requests must be heard too, including those to
+        255.255.255.255: on macOS and Linux only a socket bound to 0.0.0.0
+        receives those, so one replaces the broadcast address listeners (it
+        receives subnet broadcasts as well, and a socket bound to the
+        interface's address still gets the replies sent to it). Windows
+        delivers them to the interface listeners.
+
         A listener that can't be opened stops start() (initial=True); later it
         is logged and left out.
         """
+        self._own = {address for _, address, _, _ in (self._network or ())}
         interfaces = broadcast_interfaces() if self.local else []
         plan = {}  # local ip -> targets sent from it
         for _, address, broadcast, _ in interfaces:
@@ -507,7 +919,12 @@ class Discovery:
             if broadcast and broadcast != BROADCAST:
                 targets.append((broadcast, HCONTROL_PORT))
             logging.info("Broadcasting on %s to %s", address, ", ".join(ip for ip, _ in targets))
-        if sys.platform != "win32":
+        if self.proxy and sys.platform != "win32":
+            plan.setdefault("0.0.0.0", [])
+        elif self.proxy:
+            for _, address, _, _ in interfaces or broadcast_interfaces():
+                plan.setdefault(address, [])
+        elif sys.platform != "win32":
             for _, _, broadcast, _ in interfaces:
                 if broadcast and broadcast != BROADCAST:
                     plan.setdefault(broadcast, [])
@@ -546,6 +963,8 @@ class Discovery:
 
     def stop(self):
         self._stop.set()
+        if self.proxy:
+            self.proxy.stop()
         with self._targets_lock:
             for sock, _ in self._sockets:
                 sock.close()
@@ -624,6 +1043,8 @@ class Discovery:
                 logging.warning("Unparseable discovery message from %s: %s", addr, text)
                 continue
 
+            if command == "disco" and self.proxy:
+                self.proxy.answer(data, info, addr, sock)
             if command == "disco":
                 # A controller's own disco request, sent from its HControl
                 # port with "replyport" naming that port, e.g. broadcast by
@@ -653,6 +1074,8 @@ class Discovery:
         # leaves a field out changes nothing. Nothing is reported once
         # stopped: replies and controller lists still in flight when the user
         # quits are dropped quietly.
+        if self.is_self(key[:2]):
+            return  # this tool's proxy, e.g. listed by a controller that found it
         with self.lock:
             if self._stop.is_set():
                 return
@@ -773,7 +1196,7 @@ class Discovery:
             return
         if address.is_unspecified or address.is_loopback or address.is_multicast or address.is_reserved:
             return  # e.g. "0.0.0.0": nothing to send discovery to
-        if not isinstance(port, int) or not 0 < port < 65536:
+        if not isinstance(port, int) or not 0 < port < 65536 or self.is_self(target):
             return
         with self._targets_lock:
             with self.lock:
@@ -1047,6 +1470,8 @@ def scope_lines(discovery, target_specs=()):
     lines.append(f"  Interval:  {discovery.interval_s:g}s between rounds")
     if not discovery.children:
         lines.append("  Children:  excluded (--no-children)")
+    if discovery.proxy:
+        lines.append(f"  Proxy:     {discovery.proxy.describe()}")
     return lines
 
 
@@ -1059,18 +1484,24 @@ def print_header(console, discovery, target_specs=(), timestamps=False, columns=
 
 
 def interactive(targets=(), interval_s=DISCOVERY_INTERVAL_S, target_specs=(), local=True, children=True,
-                timestamps=False, columns=SCREEN_COLUMNS, wrap=False):
+                timestamps=False, columns=SCREEN_COLUMNS, wrap=False, proxy=None):
     """Discover in the background, logging devices as they are discovered (+),
     change (~) or are disconnected (-). Enter lists the devices currently responding.
     With timestamps, each event line starts with the time. columns are the
     device columns shown; long lines are cut at the window edge unless wrap.
-    Returns on Ctrl+C; returns 1 at once if discovery can't start.
+    With a Proxy, also answers discovery as an HControl router (see Proxy).
+    Returns on Ctrl+C.
     """
     console = Console()
 
-    def network_changed():
-        line = "Network changed: " + scope_lines(discovery)[1].strip()
+    def notice(line):
         console.notice(f"{timestamp()} {line}" if timestamps else line)
+
+    def network_changed():
+        notice("Network changed: " + scope_lines(discovery)[1].strip())
+
+    if proxy:
+        proxy.on_client = notice
 
     discovery = Discovery(
         targets,
@@ -1079,6 +1510,7 @@ def interactive(targets=(), interval_s=DISCOVERY_INTERVAL_S, target_specs=(), lo
         local=local,
         children=children,
         on_network=network_changed,
+        proxy=proxy,
     )
 
     try:
@@ -1352,6 +1784,35 @@ def main():
              "(default: logs/ next to hcdiscover.py); without --log nothing is written",
     )
     p.add_argument(
+        "--proxy",
+        nargs="?",
+        const="",
+        metavar="ADDRS",
+        help="also act as an HControl router, as a MUSE controller does: answer discovery, and list the "
+             "devices found to clients such as AVX Manager. Served on every local address, or only on "
+             "ADDRS (comma-separated local addresses). Not with --list",
+    )
+    p.add_argument(
+        "--proxy-port",
+        type=int,
+        metavar="PORT",
+        help=f"HControl port for --proxy (default {HCONTROL_PORT}, or {OMNI_MUSE_PORT} if {HCONTROL_PORT} "
+             "is in use on this computer)",
+    )
+    p.add_argument("--proxy-name", metavar="NAME", help="device name for --proxy (default hcdiscover-<computer name>)")
+    p.add_argument(
+        "--proxy-cert",
+        metavar="FILE",
+        help="certificate (PEM) for --proxy's secure HControl; may include the key. Default: a "
+             "self-signed certificate made at start",
+    )
+    p.add_argument("--proxy-key", metavar="FILE", help="private key (PEM) for --proxy-cert, if not in it")
+    p.add_argument(
+        "--proxy-tls-only",
+        action="store_true",
+        help="--proxy refuses plain HControl, as controllers with insecure HControl disabled do",
+    )
+    p.add_argument(
         "--install",
         action="store_true",
         help=f"make hcdiscover a command you can run by name from any terminal: adds it to {bin_dir()}, "
@@ -1386,6 +1847,29 @@ def main():
     if args.no_local and not extra:
         p.error("--no-local needs --target")
 
+    proxy_options = [o for o, v in (("--proxy-port", args.proxy_port), ("--proxy-name", args.proxy_name),
+                                    ("--proxy-cert", args.proxy_cert), ("--proxy-key", args.proxy_key),
+                                    ("--proxy-tls-only", args.proxy_tls_only)) if v]
+    proxy = None
+    if args.proxy is None:
+        if proxy_options:
+            p.error(f"{', '.join(proxy_options)} needs --proxy")
+    else:
+        if args.list:
+            p.error("--proxy runs until you quit: not with --list")
+        if args.proxy_key and not args.proxy_cert:
+            p.error("--proxy-key needs --proxy-cert")
+        if args.proxy_port is not None and not 0 < args.proxy_port < 65536:
+            p.error("--proxy-port must be 1-65535")
+        addresses = [a.strip() for a in args.proxy.split(",") if a.strip()]
+        for address in addresses:
+            try:
+                ipaddress.IPv4Address(address)
+            except ValueError:
+                p.error(f"--proxy: {address!r} is not an IPv4 address")
+        proxy = Proxy(addresses, args.proxy_port, args.proxy_name, args.proxy_cert, args.proxy_key,
+                      args.proxy_tls_only)
+
     targets = [(addr, HCONTROL_PORT) for addr in extra]
     local = not args.no_local
 
@@ -1406,6 +1890,7 @@ def main():
         status = interactive(
             targets, interval_s=args.interval, target_specs=args.target, local=local,
             children=not args.no_children, timestamps=args.timestamps, columns=columns, wrap=args.wrap,
+            proxy=proxy,
         )
         if status:
             return status  # failed to start
