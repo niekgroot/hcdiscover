@@ -45,8 +45,10 @@ reply) is asked over plain HControl instead, and remembered as plain from then o
 Endpoints off the standard port: a BSS Soundweb OMNI runs a MUSE controller of
 its own on the same address, as an HControl endpoint on port 54197 (UDP and
 TCP). On its subnet it broadcasts its own disco request from that port, with
-"replyport"; any such request off port 4197 makes that address and port a
-target. From other subnets, every OMNI found is also sent disco on port 54197.
+"replyport" naming it, as controllers do; any such request off port 4197
+makes that address and port a target. Requests from HControl clients (no
+replyport, or one other than the port they came from) are not. From other
+subnets, every OMNI found is also sent disco on port 54197.
 
 Devices are keyed by (ip, port), which is also where discovery is sent to
 them; a child device by its controller's (ip, port) and its name.
@@ -583,13 +585,15 @@ class Discovery:
                 continue
 
             if command == "disco":
-                # A device's own disco request, e.g. broadcast by the MUSE in a
-                # Soundweb OMNI from its HControl port with "replyport". One off
-                # the standard port is sent discovery there. Those on the
-                # standard port already reply to the broadcast (and include
-                # other HControl tools): left alone.
-                port = info.get("replyport") or source_port
-                if port != HCONTROL_PORT:
+                # A controller's own disco request, sent from its HControl
+                # port with "replyport" naming that port, e.g. broadcast by
+                # the MUSE in a Soundweb OMNI from port 54197. One off the
+                # standard port is sent discovery there; those on it already
+                # reply to the broadcast. Requests from HControl clients
+                # (AVX Manager, other tools) have no replyport, or one that
+                # isn't the port they came from: left alone.
+                port = info.get("replyport")
+                if port == source_port != HCONTROL_PORT:
                     self._add_target((addr, port), reason="from its own announcement")
                 continue
 

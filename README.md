@@ -186,7 +186,7 @@ A BSS Soundweb OMNI has a MUSE controller built in. It has the OMNI's IP address
    17  172.16.2.241    SoundwebLondonBLU-50v2-12088    -                       -                 -                 1.15.72      child of 172.16.2.241:54197
 ```
 
-On the OMNI's own subnet, the MUSE announces itself every 10 seconds and is discovered from that, as in AVX Manager. On other subnets, the tool sends discovery to port 54197 of every OMNI it finds. Any other device that announces itself on a port other than 4197 is discovered the same way.
+On the OMNI's own subnet, the MUSE announces itself every 10 seconds and is discovered from that, as in AVX Manager. On other subnets, the tool sends discovery to port 54197 of every OMNI it finds. Any other controller that announces itself the same way, from a port other than 4197 with that port as its reply port, is discovered the same way; discovery requests from HControl tools such as AVX Manager are not mistaken for one.
 
 ### Secure HControl
 
