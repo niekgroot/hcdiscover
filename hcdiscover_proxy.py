@@ -67,7 +67,6 @@ def interface_macs():
     return macs
 
 
-
 # ----------------------------------------------------------------------
 # Self-signed certificate (secure HControl, standard library only)
 # ----------------------------------------------------------------------
@@ -251,6 +250,16 @@ class Proxy:
                 # for the passphrase on the terminal.
                 raise EncryptedKey()
 
+            if not self.key_file:
+                try:
+                    has_key = b"PRIVATE KEY-----" in Path(self.cert_file).read_bytes()
+                except OSError as exc:
+                    raise RuntimeError(f"Cannot use certificate {files}: {exc}") from exc
+                if not has_key:  # else OpenSSL says only "[SSL] PEM lib"
+                    raise RuntimeError(
+                        f"Cannot use certificate {files}: it has no private key. Put the key in the same file, "
+                        "or give its file with --proxy-key"
+                    )
             try:
                 self._tls.load_cert_chain(self.cert_file, self.key_file, password=no_passphrase)
             except EncryptedKey:
@@ -333,8 +342,7 @@ class Proxy:
 
     def own_addresses(self):
         """This computer's addresses, as discovery last saw them."""
-        network = self.discovery._network if self.discovery else None
-        return {address for _, address, _, _ in network or ()}
+        return self.discovery.local_addresses() if self.discovery else set()
 
     def is_self(self, key):
         """Whether a device key, (ip, port), is this proxy: discovery leaves

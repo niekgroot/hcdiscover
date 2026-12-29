@@ -164,7 +164,6 @@ LOG_DIR = Path(__file__).parent / "logs"
 # ----------------------------------------------------------------------
 
 
-
 def tool_version():
     """(version, commit): the date of the last commit to this script as
     YYYY.M.D, numeric so that tools showing firmware versions (AVX Manager)
@@ -187,6 +186,7 @@ def tool_version():
     if day is None:
         day = datetime.fromtimestamp(script.stat().st_mtime)
     return f"{day.year}.{day.month}.{day.day}", commit
+
 
 def local_ip_for(target):
     """Local interface address the OS would use to reach target (sends nothing)."""
@@ -586,6 +586,10 @@ class Discovery:
         with self.lock:
             rows = [(self.numbers[key], dict(self.devices[key])) for key in self.announced]
         return sorted(rows, key=lambda row: row[0])
+
+    def local_addresses(self):
+        """This computer's IPv4 addresses, as last seen (at start or a network change)."""
+        return {address for _, address, _, _ in self._network or ()}
 
     def find_mac(self, mac):
         for _, info in self.snapshot():

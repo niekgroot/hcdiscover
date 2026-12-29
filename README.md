@@ -275,3 +275,13 @@ To keep a log, add `--log`. Each run then writes a new log file under `logs/` ne
 | `--install` | Make `hcdiscover` a command you can run by name from any terminal (see [Running it from any terminal](#running-it-from-any-terminal)), then exit |
 | `--uninstall` | Remove the command `--install` made, then exit |
 | `--version` | Show the version and exit: the date of the last change to the script (from git, else the file's date), and its commit |
+
+## Tests
+
+The tests in `tests/` need only Python and no network: controllers, devices and clients are simulated on this computer. From the tool's folder, run:
+
+```
+python3 -m unittest discover -s tests
+```
+
+On Windows, use `py` instead of `python3`.
