@@ -424,6 +424,7 @@ class Discovery:
         self.rounds = 0         # rounds completed (sent and paused after)
         self._router_failing = set()  # controllers whose last device list request failed
         self._plain = set()           # controllers without secure HControl: asked over plain HControl
+        self._querying = set()        # controllers whose device list is being fetched now
         self._sockets = []      # (socket, targets sent from it)
         self._by_local_ip = {}  # local ip -> (socket, targets sent from it)
         self._unicast = list(self.targets)    # targets and those added since, in order
@@ -661,23 +662,37 @@ class Discovery:
                              reason=f"for the MUSE in Soundweb OMNI {describe(key)}")
 
     def _query_controllers(self):
-        """Fetch every known controller's device list, in parallel."""
+        """Fetch every known controller's device list, in parallel. The round
+        waits at most CONTROLLER_TIMEOUT_S for them: a controller that is slow
+        to answer finishes in the background (and isn't asked again until it
+        has), so it doesn't hold up discovery, nor make the child devices of
+        the others, last listed at the start of the round, expire meanwhile."""
         with self.lock:
             routers = list(self.routers)
         threads = [threading.Thread(target=self._query_controller, args=(key,), daemon=True) for key in routers]
         for thread in threads:
             thread.start()
+        deadline = time.monotonic() + CONTROLLER_TIMEOUT_S
         for thread in threads:
-            thread.join()
+            thread.join(max(0, deadline - time.monotonic()))
 
     def _query_controller(self, key):
         """Add the devices a controller lists as targets, and the endpoints it
         hosts (those at its own address and port) as devices, from its
         HControl list: secure HControl, else plain. A Soundweb OMNI and its
         MUSE share an address, on different ports; the MUSE lists the OMNI,
-        but the OMNI doesn't list its MUSE."""
+        but the OMNI doesn't list its MUSE.
+
+        A controller remembered as plain whose plain request fails is asked
+        over secure HControl again next time: it may have been taken as plain
+        after a timeout, or have had insecure HControl disabled since."""
+        with self.lock:
+            if key in self._querying:
+                return  # the last request is still running
+            self._querying.add(key)
+        plain = key in self._plain
         try:
-            entries, secure = hcontrol_list(*key, secure=key not in self._plain)
+            entries, secure = hcontrol_list(*key, secure=not plain)
             if not secure:
                 self._plain.add(key)  # logged by hcontrol_list
             for entry in entries:
@@ -689,9 +704,14 @@ class Discovery:
                     self._update_hosted(key, entry)
             self._router_failing.discard(key)
         except (OSError, ValueError, RuntimeError) as exc:
+            if plain:
+                self._plain.discard(key)
             if key not in self._router_failing:  # log once until it works again
                 logging.info("Device list from controller %s failed: %s", describe(key), exc)
             self._router_failing.add(key)
+        finally:
+            with self.lock:
+                self._querying.discard(key)
 
     def _update_hosted(self, controller_key, entry):
         """Show an endpoint a controller hosts as a device. It shares the
