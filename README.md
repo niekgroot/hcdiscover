@@ -229,3 +229,4 @@ To keep a log, add `--log`. Each run then writes a new log file under `logs/` ne
 | `--log [DIR]` | Also write a log file of every event and what discovery did, in `DIR` (default `logs/` next to `hcdiscover.py`). Without it, nothing is written |
 | `--install` | Make `hcdiscover` a command you can run by name from any terminal (see [Running it from any terminal](#running-it-from-any-terminal)), then exit |
 | `--uninstall` | Remove the command `--install` made, then exit |
+| `--version` | Show the version and exit: the date of the last change to the script (from git, else the file's date), and its commit |

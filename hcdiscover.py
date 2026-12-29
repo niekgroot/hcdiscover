@@ -81,6 +81,7 @@ import logging
 import os
 import shutil
 import socket
+import subprocess
 import ssl
 import sys
 import threading
@@ -158,6 +159,30 @@ LOG_DIR = Path(__file__).parent / "logs"
 # HControl discovery (UDP, background)
 # ----------------------------------------------------------------------
 
+
+
+def tool_version():
+    """(version, commit): the date of the last commit to this script as
+    YYYY.M.D, numeric so that tools showing firmware versions (AVX Manager)
+    can show it, and moving with every change without being kept up by hand;
+    and that commit's short hash. Outside a git checkout: the script's
+    modification date, and no hash. git is only run in a checkout, as on
+    macOS without the developer tools it asks to install them."""
+    script = Path(__file__).resolve()
+    day, commit = None, ""
+    if (script.parent / ".git").exists():
+        try:
+            out = subprocess.run(
+                ["git", "-C", str(script.parent), "log", "-1", "--format=%cs %h", "--", script.name],
+                capture_output=True, text=True, timeout=5,
+            ).stdout.split()
+            if len(out) == 2:
+                day, commit = datetime.strptime(out[0], "%Y-%m-%d"), out[1]
+        except (OSError, subprocess.SubprocessError, ValueError):
+            pass
+    if day is None:
+        day = datetime.fromtimestamp(script.stat().st_mtime)
+    return f"{day.year}.{day.month}.{day.day}", commit
 
 def local_ip_for(target):
     """Local interface address the OS would use to reach target (sends nothing)."""
@@ -1323,6 +1348,9 @@ def main():
              "then exits",
     )
     p.add_argument("--uninstall", action="store_true", help="remove the command --install made, then exit")
+    version, commit = tool_version()
+    p.add_argument("--version", action="version",
+                   version=f"%(prog)s {version}" + (f" (commit {commit})" if commit else ""))
     args = p.parse_args()
 
     if args.install:
