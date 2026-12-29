@@ -4,7 +4,7 @@
 
 It uses the same discovery mechanism as the AVX Manager and the MUSE VS Code Extension, and reads from devices but never changes anything on them. It asks controllers over secure HControl where they support it (see [Secure HControl](#secure-hcontrol)).
 
-![hcdiscover discovering a MUSE controller on another subnet and the devices it lists](screenshot.png)
+![hcdiscover discovering a Soundweb OMNI on another subnet and the devices it lists](screenshot.png)
 
 ## Getting started
 
