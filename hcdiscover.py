@@ -575,6 +575,10 @@ def self_signed_certificate(common_name, days=3650):
 # ----------------------------------------------------------------------
 
 
+class EncryptedKey(Exception):
+    """A --proxy certificate's private key has a passphrase."""
+
+
 def proxy_certificate(folder=None):
     """(cert_file, key_file) for --proxy without --proxy-cert: the first .pem
     file, by name, in this script's folder, and the first .key file there,
@@ -639,10 +643,22 @@ class Proxy:
     def start(self):
         self._tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         if self.cert_file:
+            files = self.cert_file + (f" with key {self.key_file}" if self.key_file else "")
+
+            def no_passphrase():
+                # Called only for an encrypted key; without it, OpenSSL asks
+                # for the passphrase on the terminal.
+                raise EncryptedKey()
+
             try:
-                self._tls.load_cert_chain(self.cert_file, self.key_file)
+                self._tls.load_cert_chain(self.cert_file, self.key_file, password=no_passphrase)
+            except EncryptedKey:
+                key = self.key_file or self.cert_file
+                raise RuntimeError(
+                    f"Cannot use certificate {files}: the private key is encrypted (has a passphrase). "
+                    f"Save it unencrypted, e.g. with: openssl pkey -in {key} -out unencrypted.key"
+                ) from None
             except (OSError, ssl.SSLError) as exc:
-                files = self.cert_file + (f" with key {self.key_file}" if self.key_file else "")
                 raise RuntimeError(f"Cannot use certificate {files}: {exc}") from exc
             cert = Path(self.cert_file).resolve()
             shown = cert.name if cert.parent == Path(__file__).resolve().parent else self.cert_file
@@ -1544,7 +1560,7 @@ def interactive(targets=(), interval_s=DISCOVERY_INTERVAL_S, target_specs=(), lo
     With timestamps, each event line starts with the time. columns are the
     device columns shown; long lines are cut at the window edge unless wrap.
     With a Proxy, also answers discovery as an HControl router (see Proxy).
-    Returns on Ctrl+C.
+    Returns on Ctrl+C; returns 1 at once if discovery can't start.
     """
     console = Console()
 
