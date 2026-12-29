@@ -28,7 +28,10 @@ the HControl devices they can see and the endpoints they host themselves
 then list, on one connection):
   list {"command":"discovered"}
   @list {"endpoints":[{"ip":"...","realIP":"...","name":"...",...}, ...],"command":"discovered"}
-Listed devices that don't already reply are sent discovery directly. The
+Listed devices that don't already reply are sent discovery directly, until
+one has gone EXPIRE_ROUNDS rounds without replying or being listed (or kept
+while its controller replies but can't be asked for its list); --target
+addresses are sent discovery throughout. The
 endpoints a controller hosts (child devices) share the controller's address
 and port and don't answer discovery, so they are shown straight from the
 list, unless --no-children.
@@ -427,6 +430,7 @@ class Discovery:
         self._target_set = set(self.targets)  # every (ip, port) discovery is sent to
         self._network = None    # network_state() when last bound
         self._via = {}          # key -> key of the controller whose list added it as a target
+        self._vouched = {}      # added target -> monotonic time it was last added, listed or announced
         self._targets_lock = threading.Lock()
         self._stop = threading.Event()
 
@@ -651,7 +655,8 @@ class Discovery:
             # Don't wait for the next round to fetch its list.
             threading.Thread(target=self._query_controller, args=(key,), daemon=True).start()
             if info.get("mode") == "controller":  # a Soundweb OMNI: look for its MUSE
-                self._add_target((key[0], OMNI_MUSE_PORT), reason=f"for the MUSE in Soundweb OMNI {describe(key)}")
+                self._add_target((key[0], OMNI_MUSE_PORT), via=key,
+                                 reason=f"for the MUSE in Soundweb OMNI {describe(key)}")
 
     def _query_controllers(self):
         """Fetch every known controller's device list, in parallel."""
@@ -697,10 +702,12 @@ class Discovery:
         self._update((*controller_key, entry["name"]), info)
 
     def _add_target(self, target, via=None, reason=None):
-        """Send discovery to target, (ip, port), from now on, unless it's
-        already a target or already replying (devices on the local subnet reply
-        to the broadcast). via is the key of the controller whose list named it;
-        otherwise reason says, for the log, why it is added."""
+        """Send discovery to target, (ip, port), unless it's already a target
+        or already replying (devices on the local subnet reply to the
+        broadcast). via is the key of the controller whose list named it (or
+        the OMNI whose MUSE it is); reason, if given, says for the log why it is
+        added. Naming a target again (still listed, announced again) keeps it
+        a target: see _expire."""
         ip, port = target
         try:
             address = ipaddress.IPv4Address(ip)
@@ -712,13 +719,20 @@ class Discovery:
             return
         with self._targets_lock:
             with self.lock:
-                if self._stop.is_set() or target in self._target_set or target in self.devices:
+                if self._stop.is_set():
+                    return
+                if target in self._target_set:
+                    if target in self._vouched:  # added earlier, not a --target or broadcast address
+                        self._vouched[target] = time.monotonic()
+                    return
+                if target in self.devices:
                     return
                 self._target_set.add(target)
                 self._unicast.append(target)
+                self._vouched[target] = time.monotonic()
                 if via:
                     self._via[target] = via
-            logging.info("Discovery target %s added %s", describe(target), f"from controller {describe(via)}" if via else reason)
+            logging.info("Discovery target %s added %s", describe(target), reason or f"from controller {describe(via)}")
             try:
                 local_ip = local_ip_for(target)
                 if local_ip not in self._by_local_ip:
@@ -731,10 +745,20 @@ class Discovery:
         sock.sendto(DISCO_REQUEST, target)  # don't wait for the next round
 
     def _expire(self):
+        """Report devices that stopped replying as disconnected, and stop
+        sending discovery to targets nothing vouches for any more.
+
+        A device is gone after EXPIRE_ROUNDS rounds without a reply (a child
+        device: without its controller listing it). A target added since the
+        start (not a --target address) is dropped once it has gone as long
+        without a reply, a controller listing it or an announcement of its
+        own; one whose controller still replies but can't be asked for its
+        list is kept until that controller is gone too. A dropped target is
+        added again as soon as it is listed or announced again."""
         expire_s = EXPIRE_ROUNDS * self.interval_s + EXPIRE_GRACE_S
         cutoff = time.monotonic() - expire_s
-        gone = []
-        with self.lock:
+        gone, dropped = [], []
+        with self._targets_lock, self.lock:
             if self._stop.is_set():
                 return
             for key, seen in list(self.last_seen.items()):
@@ -745,7 +769,22 @@ class Discovery:
                     if key in self.announced:
                         self.announced.discard(key)
                         gone.append((self.numbers[key], info))
+            for target, vouched in list(self._vouched.items()):
+                via = self._via.get(target)
+                if vouched >= cutoff or target in self.devices or (via in self.routers and via in self._router_failing):
+                    continue
+                del self._vouched[target]
+                self._via.pop(target, None)
+                self._target_set.discard(target)
+                self._unicast.remove(target)
+                for _, targets in self._sockets:
+                    if target in targets:
+                        targets.remove(target)
+                dropped.append(target)
 
+        for target in dropped:
+            logging.info("Discovery target %s dropped: no reply, and not listed or announced, for %g s",
+                         describe(target), expire_s)
         for number, info in gone:
             logging.info("Discovery %s", format_line("-", number, info))
             self.on_event("-", number, info, None)

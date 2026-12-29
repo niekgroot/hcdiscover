@@ -159,6 +159,8 @@ python hcdiscover.py --target 172.16.0.0/22 --interval 30
 
 Controllers keep a list of the HControl devices they can see: MUSE controllers (model MU-…) and BSS Soundweb OMNI. When the tool discovers a controller, it asks for that list at the start of every round, and sends discovery directly to any listed device that is not already replying. This finds devices on subnets that the broadcast does not reach, without needing `--target` for them.
 
+A listed device that does not answer keeps being sent discovery for as long as a controller lists it. Once it has gone three rounds without answering or being listed, the tool stops sending to it, until a controller lists it again. If a controller still answers discovery but its list cannot be fetched, the devices it listed keep being sent discovery until the controller itself disconnects. A controller found from its own announcements (see [the MUSE in a Soundweb OMNI](#the-muse-in-a-soundweb-omni)) stops being sent discovery the same way, once it stops announcing itself and answering. Addresses given with `--target` are always sent discovery.
+
 The last column shows `via` and the controller that listed the device. A device on the local network can also show `via` a controller, if the controller listed it before it answered the broadcast, as in the [firmware update example](#example-a-unit-updating-its-firmware).
 
 ### Child devices hosted by a controller
