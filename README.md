@@ -237,6 +237,16 @@ AVX Manager finds the proxy by itself, by broadcast, as it finds a MUSE: it does
 - **A device listed under Managing Subnet Devices** that AVX Manager cannot talk to, such as one that accepts only secure HControl, was not shown from the proxy's list either. Remove it there to see it.
 - **Other controllers fetch the list too.** A Soundweb OMNI passes the devices it finds there on in its own list (not the controllers), so AVX Manager may also see them through the OMNI.
 
+### Advertising to a remote controller (tested, not built)
+
+The proxy answers only clients that find it on the networks this computer is on. The reverse, making this computer's devices appear at a remote site, was tested by hand on 2026-12-29 and not built. The idea: send this tool's own `@disco` (what the proxy answers discovery with) to a controller at the remote site, each round, so that the controller finds the proxy and passes its list on. Findings, with hcdiscover on 172.16.1.102 running `--proxy 172.16.1.102 --target 172.16.2.243`, and controllers on 172.16.2.0/24:
+
+- **An unsolicited `@disco` works; an announcement does not.** A `disco` request with `"replyport":4197`, sent from port 4197 (how the MUSE in a Soundweb OMNI announces itself), was answered but did not get the proxy listed. An `@disco` reply nobody asked for, with the proxy's details (`Proxy.disco_info`), sent from port 4197 to the controller's port 4197, got it listed by both a MUSE (MU-1300) and a Soundweb OMNI.
+- **Only the OMNI passed the devices on.** It fetched the proxy's list every 10 seconds, over plain HControl, and listed the devices found there that use plain HControl (the 1.x SVSI units, not the secure-only MUSE at 172.16.1.88). The MUSE listed the proxy but never fetched its list.
+- **Both forget the proxy about 45 to 75 seconds after its last `@disco`.** Sending it every round (5 seconds) would be plenty.
+- **The OMNI keeps the devices.** It adds the devices from the list as discovery targets of its own and keeps them after the proxy has stopped and been forgotten, listing each while it replies: with the 1.x uplink cut they went, and came back as soon as it was restored, with no proxy running. Only restarting the OMNI clears them. Advertising therefore changes the remote controller until its next restart, so it should be opt-in, to controllers named explicitly (for example `--advertise 172.16.2.243`), and documented as such.
+- **Not tested:** the smallest `@disco` the OMNI accepts; a proxy port other than 4197; secure HControl for the fetch (the OMNI used plain, so `--proxy-tls-only` would probably stop it).
+
 ## Other programs using UDP port 4197
 
 Replies always arrive on UDP port 4197. If another program uses that port at the same time (a second copy of this tool, AVX Manager, or the MUSE VS Code Extension), only one of them receives the replies. On macOS that is the program that opened the port most recently.
