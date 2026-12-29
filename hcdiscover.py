@@ -616,15 +616,13 @@ class Proxy:
     off 4197, UDP disco requests are taken on that port too.
     """
 
-    def __init__(self, addresses=(), port=None, name=None, cert_file=None, key_file=None, tls_only=False,
-                 on_client=None):
+    def __init__(self, addresses=(), port=None, name=None, cert_file=None, key_file=None, tls_only=False):
         self.addresses = list(addresses)
         self.requested_port = port
         self.port = None  # once started
         self.name = name or f"hcdiscover-{socket.gethostname().split('.')[0]}"
         self.cert_file, self.key_file = cert_file, key_file
         self.tls_only = tls_only
-        self.on_client = on_client or (lambda line: None)
         self.certificate = None  # description, once started
         self.discovery = None  # set by Discovery
         # uuid.getnode() is the fallback (Windows): a made-up address when it
@@ -636,7 +634,6 @@ class Proxy:
         self._tls = None
         self._servers = []  # listening TCP sockets
         self._udp = []      # UDP sockets on the port, when it isn't 4197
-        self._clients = set()  # addresses whose first list request was reported
         self._answered = set()  # addresses whose first disco request was logged
         self._stop = threading.Event()
 
@@ -865,11 +862,8 @@ class Proxy:
             return reply(self.disco_info(local_ip))
         if command == "list" and isinstance(request, dict) and request.get("command") == "discovered":
             endpoints = self.endpoints()
-            if addr not in self._clients:
-                self._clients.add(addr)
-                self.on_client(f"Proxy: {addr} fetched the device list ({len(endpoints)} devices, "
-                               f"{'secure' if secure else 'plain'} HControl)")
-            logging.info("Proxy: list of %d devices sent to %s", len(endpoints), addr)
+            logging.info("Proxy: list of %d devices sent to %s (%s HControl)", len(endpoints), addr,
+                         "secure" if secure else "plain")
             return reply({"endpoints": endpoints, "command": "discovered"})
         if command == "starttls":
             return reply({"error": "starttls must be the first request"})
@@ -1569,9 +1563,6 @@ def interactive(targets=(), interval_s=DISCOVERY_INTERVAL_S, target_specs=(), lo
 
     def network_changed():
         notice("Network changed: " + scope_lines(discovery)[1].strip())
-
-    if proxy:
-        proxy.on_client = notice
 
     discovery = Discovery(
         targets,

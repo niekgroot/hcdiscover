@@ -212,7 +212,7 @@ The header then shows the proxy:
   Proxy:     router "hcdiscover-studio-mac" on all addresses, port 4197 (secure or plain HControl, self-signed certificate)
 ```
 
-and a line appears the first time each client fetches the list, for example `Proxy: 172.16.1.50 fetched the device list (12 devices, secure HControl)`.
+With `--log`, every list request is recorded in the log file, for example `Proxy: list of 12 devices sent to 172.16.1.50 (secure HControl)`.
 
 What the proxy does and does not do:
 
