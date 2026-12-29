@@ -206,6 +206,8 @@ With `--proxy`, the tool also acts as an HControl router, the way a MUSE control
 python hcdiscover.py --target 172.16.3.0/24 --proxy
 ```
 
+The proxy is in a file of its own, `hcdiscover_proxy.py`, which must be next to `hcdiscover.py` (also when run through `--install`). Discovery itself needs only `hcdiscover.py`.
+
 The header then shows the proxy:
 
 ```text
