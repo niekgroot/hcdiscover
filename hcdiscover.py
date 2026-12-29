@@ -654,9 +654,11 @@ class Discovery:
             logging.info("Controller %s discovered", describe(key))
             # Don't wait for the next round to fetch its list.
             threading.Thread(target=self._query_controller, args=(key,), daemon=True).start()
-            if info.get("mode") == "controller":  # a Soundweb OMNI: look for its MUSE
-                self._add_target((key[0], OMNI_MUSE_PORT), via=key,
-                                 reason=f"for the MUSE in Soundweb OMNI {describe(key)}")
+        if info.get("mode") == "controller" and not info.get("hosted"):
+            # A Soundweb OMNI: look for its MUSE for as long as the OMNI replies
+            # (the OMNI doesn't list its MUSE, so nothing else keeps it a target).
+            self._add_target((key[0], OMNI_MUSE_PORT), via=key,
+                             reason=f"for the MUSE in Soundweb OMNI {describe(key)}")
 
     def _query_controllers(self):
         """Fetch every known controller's device list, in parallel."""
@@ -672,7 +674,8 @@ class Discovery:
         """Add the devices a controller lists as targets, and the endpoints it
         hosts (those at its own address and port) as devices, from its
         HControl list: secure HControl, else plain. A Soundweb OMNI and its
-        MUSE share an address, on different ports, and list each other."""
+        MUSE share an address, on different ports; the MUSE lists the OMNI,
+        but the OMNI doesn't list its MUSE."""
         try:
             entries, secure = hcontrol_list(*key, secure=key not in self._plain)
             if not secure:
