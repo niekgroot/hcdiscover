@@ -699,11 +699,15 @@ class Proxy:
 
     def answer(self, data, info, addr, reply_from=None):
         """Answer a UDP disco request with this tool's @disco, unless it is
-        this tool's own request (another HControl tool on this computer sends
-        from the same address and port, so the request itself tells them
-        apart) or came in on an address not served. The reply goes to the
-        requester's replyport, else port 4197, as devices do."""
-        if data.strip() == DISCO_REQUEST.strip():
+        this tool's own request or came in on an address not served. The reply
+        goes to the requester's replyport, else port 4197, as devices do.
+
+        Own requests are told apart by address and content together: another
+        HControl tool on this computer sends from the same address and port
+        (with a request of its own), and AVX Manager sends the very same
+        request as this tool (from another computer)."""
+        own = self.discovery._own if self.discovery else ()
+        if addr in own and data.strip() == DISCO_REQUEST.strip():
             return
         port = info.get("replyport") if isinstance(info.get("replyport"), int) else HCONTROL_PORT
         try:
