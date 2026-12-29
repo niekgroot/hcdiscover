@@ -19,9 +19,60 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 import hcdiscover as h  # noqa: E402
-import hcdiscover_proxy as hp  # noqa: E402  (its self-signed certificate, for TLS controllers)
 
 C1, C2 = ("10.0.0.1", 4197), ("10.0.0.2", 4197)
+
+# For the fake controllers' secure HControl only: a self-signed certificate
+# and its key, made for these tests (openssl req -x509 -newkey rsa:2048 -nodes
+# -days 36500 -subj /CN=hcdiscover-test) and used for nothing else.
+TEST_CERTIFICATE_AND_KEY = """\
+-----BEGIN CERTIFICATE-----
+MIIC9jCCAd6gAwIBAgIUIK196T6xAAO0Qp/DwJdRMWaW3kEwDQYJKoZIhvcNAQEL
+BQAwGjEYMBYGA1UEAwwPaGNkaXNjb3Zlci10ZXN0MCAXDTI2MTIyOTEyNTAyOVoY
+DzIxMjYxMjA1MTI1MDI5WjAaMRgwFgYDVQQDDA9oY2Rpc2NvdmVyLXRlc3QwggEi
+MA0GCSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQCS2t6D3HnXD+YyXAFXfjphnbpG
+Ki8Qoxs8+0oV2+YmT+Qj/LUMop63Wb8KgyG5rdPgdpht/qnaEXZ8ckiTiPaJk/6Y
+bPDgmwQPynpa/v/THGNRcNl+3fc1es3O89ZrShlo3y24mYiRttwOy1AmtxuIhcHl
+kwiRHaVFyL46DUtv8j98vKJnRPYSjvnZpDlrDf6ipmKpeeoy/6R7u9+2oN3VEMcN
+8JpokzMfhGxkIUbPGlXfKBv7k4173XfLkCIVDmb4SveiR6pJP8Ic6HiHuhHbpX06
+YYwZIN+2Pq5JycF4oxY+AJqE7YJKf9Cd3Rkbb2zotnBa4MbOh3Z5SOLdcC2tAgMB
+AAGjMjAwMB0GA1UdDgQWBBSTz65mGndXwhZZUAxSMhXU3d/cdTAPBgNVHRMBAf8E
+BTADAQH/MA0GCSqGSIb3DQEBCwUAA4IBAQAiP2e/cUw7WMk6xWjDnUDFImG3KgTe
+9YKsACv/8mBgWGyKa6DO/4m6nMnEuH2s01Jzm9Q2NH5rXvlglLzdslLEwjdTDCxf
+qImDE8c9sLoG2hGfkGVVULDYhuWx8CES8wVlPdDU/N9IfG/s3xP9qEbH6FCXESPr
+OrcD21B7eEiMcYoR7OPpaWA6/O8D+7EKAHOp9xYZzmaV+/4PhU9TWQm05kKKNyhl
+Ex476v3i5sIhr+4NZfNAzZBYRI6TLTFpuAodg/dtgwelA5jb8D4SdhJFH20LL4Lm
+EQktobuswEEAyPPF30QPwrYDDQXnUAUZw6RUc00A9VDE8ChyMYrLzoLN
+-----END CERTIFICATE-----
+-----BEGIN PRIVATE KEY-----
+MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQCS2t6D3HnXD+Yy
+XAFXfjphnbpGKi8Qoxs8+0oV2+YmT+Qj/LUMop63Wb8KgyG5rdPgdpht/qnaEXZ8
+ckiTiPaJk/6YbPDgmwQPynpa/v/THGNRcNl+3fc1es3O89ZrShlo3y24mYiRttwO
+y1AmtxuIhcHlkwiRHaVFyL46DUtv8j98vKJnRPYSjvnZpDlrDf6ipmKpeeoy/6R7
+u9+2oN3VEMcN8JpokzMfhGxkIUbPGlXfKBv7k4173XfLkCIVDmb4SveiR6pJP8Ic
+6HiHuhHbpX06YYwZIN+2Pq5JycF4oxY+AJqE7YJKf9Cd3Rkbb2zotnBa4MbOh3Z5
+SOLdcC2tAgMBAAECggEAHWwU4znHvmcM0X+d9DPRyg9yC881TUHEeggFnJIJTxk4
+Bd7CPkURg/4K2LYTinIxbjoMiZMZYBuaD85MzKRG8qLwQgUnkHR2UJyaPYNz6U25
+d05jAPhDKFeRhtpTFf1LUHfQXvkBw+HtPliNFyid71EPGyoFcB+OpofU1uglekiy
+qPVnLTlzyuDZbj6J9JLwhUcuHoGitrYhXjSizdArfKwqFiPE3uG1Oqi6+DPxxQAv
+SDpgheVxHYrJaTeqIYycaMxj2RDYmLjWwUNYKAktZG2KlCPO5OtGp1d20DxnuUar
+UG3hyWL7hNPfzO1z1q5x6fsml58zYkJWaesvCXO/sQKBgQDGfHKcyvskf+pSnWVn
+chRcnPHnBD/Au8IqtI49G3eDvOpUy3G/FHf/7SDwLGeqMV4lS+Cep1RTLX6HNpES
+tt5hHyLR0UmQzUatCtQzQYItm2nSVM1oBy9a76I/T8YymBCaUmuFC/JMT+5JTis1
+PMEZEzwr58KD36jkm89MCybInQKBgQC9aHXPOKMJUqRB3ml3Rn4CtBd4mGrnq+AP
+L7xLVXSdNfkDayAJtrhpXeqXgAa+B7d0ysE4BZURWmNE3gfNcIyL5sKG1YlVfV5G
+4OVqhUyTDIOIgqc+DNx0pQj118weiX25ENAXk/C6a6SoTxSm074Vg2dklIpACd+O
+TouypBVEUQKBgQDBs29SbpC65Q5zQ2FTm7QdUZiNX8srttBdRslM/0IaUUHKMKS3
+2izlmK+9U0hzgiwjb7IsgpW7erlxESJwxf+tfmpHotwNMRdZBiliP/rfsTyLY/D1
+JZXkQ9ntuVdtxpLlV6vQMoFqUdL0vRFTqg+z/d6J5mogsiOrvhaGWpelzQKBgQCU
+4haww4lMW7yn1ic6zZthjqRgdBaccrsV1OUCpnKa3QEXEc7GM+2zTVKIseca2r/3
+OyU0Xxb05ALh8FFbyFuB4OsJx7JDE9/WgRN0bsFpWU3PMTw7BysHOW7YqD9XxaWg
+ojmgPvbb4p80eaz3Ebv59yd/pU8i1V/34X/n9RiOcQKBgFdkK3QQeXMi1FyUPlLC
+sJL9DsIATXrht3AiDIupYGY3/JHl6eJuwgsDjOR2N6ElcgippJ4E+wfj9FKyLv+y
+V06l1mI2ubUaHLl02jP0A2Z5EYwm7PBk067EPPAPZfXgScz9sPNyTqscYISJqlpT
+tPF2m8FALDzGad8/DMDf5QRI
+-----END PRIVATE KEY-----
+"""
 
 
 def no_route(target):
@@ -435,7 +486,7 @@ class TestQueryController(Quiet):
 
 class FakeController:
     """An HControl controller on 127.0.0.1: answers starttls (accepting it with
-    a self-signed certificate, or refusing it), disco and list."""
+    the test certificate, or refusing it), disco and list."""
 
     _cert = None
 
@@ -453,13 +504,15 @@ class FakeController:
 
     @classmethod
     def certificate_file(cls):
+        """TEST_CERTIFICATE_AND_KEY in a file, as load_cert_chain needs one."""
         if cls._cert is None:
+            import atexit
+            import os
             import tempfile
-            cert, key = hp.self_signed_certificate("test")
-            f = tempfile.NamedTemporaryFile("w", suffix=".pem", delete=False)
-            f.write(cert + key)
-            f.close()
+            with tempfile.NamedTemporaryFile("w", suffix=".pem", delete=False) as f:
+                f.write(TEST_CERTIFICATE_AND_KEY)
             cls._cert = f.name
+            atexit.register(os.unlink, f.name)
         return cls._cert
 
     def close(self):
@@ -551,24 +604,15 @@ class TestCommandLine(unittest.TestCase):
         self.assertRegex(result.stdout, r"^hcdiscover\.py \d{4}\.\d+\.\d+")
 
     def test_option_errors(self):
-        for args, message in ((["--proxy-port", "5000"], "needs --proxy"),
-                              (["--proxy", "--list"], "not with --list"),
-                              (["--proxy", "x.y"], "is not an IPv4 address"),
-                              (["--proxy", "--proxy-key", "a.key"], "--proxy-key needs --proxy-cert"),
-                              (["--target", "10.0.0"], "Invalid --target")):
+        for args, message in ((["--target", "10.0.0"], "Invalid --target"),
+                              (["--no-local"], "--no-local needs --target"),
+                              (["--interval", "0"], "at least 1"),
+                              (["--columns", "ip,bogus"], "unknown bogus"),
+                              (["--list", "--timestamps"], "not --list")):
             with self.subTest(args=args):
                 result = self.run_tool(*args)
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertIn(message, result.stderr)
-
-    def test_proxy_needs_its_file(self):
-        import shutil
-        import tempfile
-        with tempfile.TemporaryDirectory() as folder:
-            shutil.copy(ROOT / "hcdiscover.py", folder)
-            result = self.run_tool("--proxy", cwd=folder)
-        self.assertEqual(result.returncode, 2)
-        self.assertIn("needs hcdiscover_proxy.py", result.stderr)
 
 
 if __name__ == "__main__":

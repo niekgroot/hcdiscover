@@ -3,6 +3,3 @@ __pycache__/
 logs/
 .DS_Store
 docs/
-# --proxy certificates and keys
-*.pem
-*.key

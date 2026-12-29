@@ -56,9 +56,6 @@ subnets, every OMNI found is also sent disco on port 54197.
 Devices are keyed by (ip, port), which is also where discovery is sent to
 them; a child device by its controller's (ip, port) and its name.
 
-With --proxy, the tool is also an HControl router listing the devices found
-to clients such as AVX Manager: see hcdiscover_proxy.py, loaded only then.
-
 Usage:
   python3 hcdiscover.py                 # discover continuously
   python3 hcdiscover.py --list          # discover and list once, then exit
@@ -72,7 +69,6 @@ Usage:
 --target addresses are sent discovery in addition to the local broadcasts
 (unless --no-local); devices on other subnets reply to this machine's address.
 --timestamps applies to live output only, not --list.
-  python3 hcdiscover.py --target 172.16.3.0/24 --proxy       # list another subnet's devices to AVX Manager
   python3 hcdiscover.py --install       # then type hcdiscover in any terminal
 """
 
@@ -166,9 +162,8 @@ LOG_DIR = Path(__file__).parent / "logs"
 
 def tool_version():
     """(version, commit): the date of the last commit to this script as
-    YYYY.M.D, numeric so that tools showing firmware versions (AVX Manager)
-    can show it, and moving with every change without being kept up by hand;
-    and that commit's short hash. Outside a git checkout: the script's
+    YYYY.M.D, moving with every change without being kept up by hand, and
+    that commit's short hash. Outside a git checkout: the script's
     modification date, and no hash. git is only run in a checkout, as on
     macOS without the developer tools it asks to install them."""
     script = Path(__file__).resolve()
@@ -442,13 +437,10 @@ class Discovery:
 
     Devices are keyed by (ip, port), the address discovery is sent to; the
     endpoints a controller hosts by its (ip, port) and their name.
-
-    With a proxy (hcdiscover_proxy.Proxy), this tool also answers discovery
-    as an HControl router listing the devices found, and never shows itself.
     """
 
     def __init__(self, targets=(), on_event=None, interval_s=DISCOVERY_INTERVAL_S, local=True, children=True,
-                 on_network=None, proxy=None):
+                 on_network=None):
         self.targets = list(targets)  # unicast/extra targets
         self.local = local            # broadcast on every local interface
         self.children = children      # show the endpoints controllers host
@@ -476,20 +468,10 @@ class Discovery:
         self._vouched = {}      # added target -> monotonic time it was last added, listed or announced
         self._targets_lock = threading.Lock()
         self._stop = threading.Event()
-        self.proxy = proxy
-        if proxy:
-            proxy.discovery = self
 
     def start(self):
         self._network = network_state()
-        if self.proxy:
-            self.proxy.start()
-        try:
-            self._bind(initial=True)
-        except RuntimeError:
-            if self.proxy:
-                self.proxy.stop()
-            raise
+        self._bind(initial=True)
         threading.Thread(target=self._poll, daemon=True).start()
 
     def _bind(self, initial=False):
@@ -514,13 +496,6 @@ class Discovery:
         too; it receives broadcasts only, so replies still reach the others.
         Windows delivers broadcasts to those already.
 
-        With a proxy, disco requests must be heard too, including those to
-        255.255.255.255: on macOS and Linux only a socket bound to 0.0.0.0
-        receives those, so one replaces the broadcast address listeners (it
-        receives subnet broadcasts as well, and a socket bound to the
-        interface's address still gets the replies sent to it). Windows
-        delivers them to the interface listeners.
-
         A listener that can't be opened stops start() (initial=True); later it
         is logged and left out.
         """
@@ -531,12 +506,7 @@ class Discovery:
             if broadcast and broadcast != BROADCAST:
                 targets.append((broadcast, HCONTROL_PORT))
             logging.info("Broadcasting on %s to %s", address, ", ".join(ip for ip, _ in targets))
-        if self.proxy and sys.platform != "win32":
-            plan.setdefault("0.0.0.0", [])
-        elif self.proxy:
-            for _, address, _, _ in interfaces or broadcast_interfaces():
-                plan.setdefault(address, [])
-        elif sys.platform != "win32":
+        if sys.platform != "win32":
             for _, _, broadcast, _ in interfaces:
                 if broadcast and broadcast != BROADCAST:
                     plan.setdefault(broadcast, [])
@@ -575,8 +545,6 @@ class Discovery:
 
     def stop(self):
         self._stop.set()
-        if self.proxy:
-            self.proxy.stop()
         with self._targets_lock:
             for sock, _ in self._sockets:
                 sock.close()
@@ -586,10 +554,6 @@ class Discovery:
         with self.lock:
             rows = [(self.numbers[key], dict(self.devices[key])) for key in self.announced]
         return sorted(rows, key=lambda row: row[0])
-
-    def local_addresses(self):
-        """This computer's IPv4 addresses, as last seen (at start or a network change)."""
-        return {address for _, address, _, _ in self._network or ()}
 
     def find_mac(self, mac):
         for _, info in self.snapshot():
@@ -659,8 +623,6 @@ class Discovery:
                 logging.warning("Unparseable discovery message from %s: %s", addr, text)
                 continue
 
-            if command == "disco" and self.proxy:
-                self.proxy.answer(data, info, addr, sock)
             if command == "disco":
                 # A controller's own disco request, sent from its HControl
                 # port with "replyport" naming that port, e.g. broadcast by
@@ -690,8 +652,6 @@ class Discovery:
         # leaves a field out changes nothing. Nothing is reported once
         # stopped: replies and controller lists still in flight when the user
         # quits are dropped quietly.
-        if self.proxy and self.proxy.is_self(key[:2]):
-            return  # this tool's proxy, e.g. listed by a controller that found it
         with self.lock:
             if self._stop.is_set():
                 return
@@ -812,7 +772,7 @@ class Discovery:
             return
         if address.is_unspecified or address.is_loopback or address.is_multicast or address.is_reserved:
             return  # e.g. "0.0.0.0": nothing to send discovery to
-        if not isinstance(port, int) or not 0 < port < 65536 or (self.proxy and self.proxy.is_self(target)):
+        if not isinstance(port, int) or not 0 < port < 65536:
             return
         with self._targets_lock:
             with self.lock:
@@ -1086,8 +1046,6 @@ def scope_lines(discovery, target_specs=()):
     lines.append(f"  Interval:  {discovery.interval_s:g}s between rounds")
     if not discovery.children:
         lines.append("  Children:  excluded (--no-children)")
-    if discovery.proxy:
-        lines.append(f"  Proxy:     {discovery.proxy.describe()}")
     return lines
 
 
@@ -1100,12 +1058,11 @@ def print_header(console, discovery, target_specs=(), timestamps=False, columns=
 
 
 def interactive(targets=(), interval_s=DISCOVERY_INTERVAL_S, target_specs=(), local=True, children=True,
-                timestamps=False, columns=SCREEN_COLUMNS, wrap=False, proxy=None):
+                timestamps=False, columns=SCREEN_COLUMNS, wrap=False):
     """Discover in the background, logging devices as they are discovered (+),
     change (~) or are disconnected (-). Enter lists the devices currently responding.
     With timestamps, each event line starts with the time. columns are the
     device columns shown; long lines are cut at the window edge unless wrap.
-    With a proxy, also answers discovery as an HControl router.
     Returns on Ctrl+C; returns 1 at once if discovery can't start.
     """
     console = Console()
@@ -1121,7 +1078,6 @@ def interactive(targets=(), interval_s=DISCOVERY_INTERVAL_S, target_specs=(), lo
         local=local,
         children=children,
         on_network=network_changed,
-        proxy=proxy,
     )
 
     try:
@@ -1395,36 +1351,6 @@ def main():
              "(default: logs/ next to hcdiscover.py); without --log nothing is written",
     )
     p.add_argument(
-        "--proxy",
-        nargs="?",
-        const="",
-        metavar="ADDRS",
-        help="also act as an HControl router, as a MUSE controller does: answer discovery, and list the "
-             "devices found to clients such as AVX Manager. Served on every local address, or only on "
-             "ADDRS (comma-separated local addresses). Not with --list",
-    )
-    p.add_argument(
-        "--proxy-port",
-        type=int,
-        metavar="PORT",
-        help=f"HControl port for --proxy (default {HCONTROL_PORT}, or {OMNI_MUSE_PORT} if {HCONTROL_PORT} "
-             "is in use on this computer)",
-    )
-    p.add_argument("--proxy-name", metavar="NAME", help="device name for --proxy (default hcdiscover-<computer name>)")
-    p.add_argument(
-        "--proxy-cert",
-        metavar="FILE",
-        help="certificate (PEM) for --proxy's secure HControl, followed by any intermediate certificates; "
-             "may include the key. Default: the first .pem file in this script's folder (with the first "
-             ".key file there), else a self-signed certificate made at start",
-    )
-    p.add_argument("--proxy-key", metavar="FILE", help="private key (PEM) for --proxy-cert, if not in it")
-    p.add_argument(
-        "--proxy-tls-only",
-        action="store_true",
-        help="--proxy refuses plain HControl, as controllers with insecure HControl disabled do",
-    )
-    p.add_argument(
         "--install",
         action="store_true",
         help=f"make hcdiscover a command you can run by name from any terminal: adds it to {bin_dir()}, "
@@ -1459,19 +1385,6 @@ def main():
     if args.no_local and not extra:
         p.error("--no-local needs --target")
 
-    proxy = None
-    if any(v is not None and v is not False for v in (args.proxy, args.proxy_port, args.proxy_name,
-                                                       args.proxy_cert, args.proxy_key, args.proxy_tls_only)):
-        # The proxy is a layer of its own, in hcdiscover_proxy.py next to this
-        # file. Run as a script, this module is __main__: register it as
-        # hcdiscover too, so hcdiscover_proxy's import doesn't load a second copy.
-        sys.modules.setdefault("hcdiscover", sys.modules[__name__])
-        try:
-            import hcdiscover_proxy
-        except ImportError as exc:
-            p.error(f"--proxy needs hcdiscover_proxy.py next to {Path(__file__).resolve().name} ({exc})")
-        proxy = hcdiscover_proxy.from_args(p, args)
-
     targets = [(addr, HCONTROL_PORT) for addr in extra]
     local = not args.no_local
 
@@ -1492,7 +1405,6 @@ def main():
         status = interactive(
             targets, interval_s=args.interval, target_specs=args.target, local=local,
             children=not args.no_children, timestamps=args.timestamps, columns=columns, wrap=args.wrap,
-            proxy=proxy,
         )
         if status:
             return status  # failed to start
