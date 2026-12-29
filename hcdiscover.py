@@ -221,6 +221,24 @@ def _sockaddr_ipv4(pointer, any_family=False):
     return socket.inet_ntoa(data) if any_family or family == socket.AF_INET else None
 
 
+def _walk_ifaddrs(visit):
+    """Call visit(name, ifaddrs) for every getifaddrs entry (macOS, Linux)
+    with an address, of an interface that is up, excluding loopback."""
+    libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
+    head = ctypes.POINTER(_Ifaddrs)()
+    if libc.getifaddrs(ctypes.byref(head)) != 0:
+        raise OSError(ctypes.get_errno(), "getifaddrs failed")
+    try:
+        node = head
+        while node:
+            ifa = node.contents
+            node = ifa.next
+            if ifa.addr and ifa.flags & IFF_UP and not ifa.flags & IFF_LOOPBACK:
+                visit(ifa.name.decode(errors="replace"), ifa)
+    finally:
+        libc.freeifaddrs(head)
+
+
 def local_interfaces():
     """[(name, address, broadcast address or None, network or None), ...] for
     every IPv4 interface that is up, excluding loopback."""
@@ -231,28 +249,20 @@ def local_interfaces():
         addresses = dict.fromkeys(i[4][0] for i in infos)
         return [(None, a, None, None) for a in addresses if not a.startswith("127.")]
 
-    libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
-    head = ctypes.POINTER(_Ifaddrs)()
-    if libc.getifaddrs(ctypes.byref(head)) != 0:
-        raise OSError(ctypes.get_errno(), "getifaddrs failed")
-    try:
-        interfaces, node = [], head
-        while node:
-            ifa = node.contents
-            node = ifa.next
-            if not ifa.addr or not ifa.flags & IFF_UP or ifa.flags & IFF_LOOPBACK:
-                continue
-            address = _sockaddr_ipv4(ifa.addr)
-            if address:
-                broadcast = _sockaddr_ipv4(ifa.broadaddr) if ifa.flags & IFF_BROADCAST and ifa.broadaddr else None
-                network = None
-                if ifa.netmask:
-                    netmask = _sockaddr_ipv4(ifa.netmask, any_family=True)
-                    network = ipaddress.IPv4Interface(f"{address}/{netmask}").network
-                interfaces.append((ifa.name.decode(errors="replace"), address, broadcast, network))
-        return interfaces
-    finally:
-        libc.freeifaddrs(head)
+    interfaces = []
+
+    def visit(name, ifa):
+        address = _sockaddr_ipv4(ifa.addr)
+        if address:
+            broadcast = _sockaddr_ipv4(ifa.broadaddr) if ifa.flags & IFF_BROADCAST and ifa.broadaddr else None
+            network = None
+            if ifa.netmask:
+                netmask = _sockaddr_ipv4(ifa.netmask, any_family=True)
+                network = ipaddress.IPv4Interface(f"{address}/{netmask}").network
+            interfaces.append((name, address, broadcast, network))
+
+    _walk_ifaddrs(visit)
+    return interfaces
 
 
 def broadcast_interfaces():
@@ -1054,7 +1064,7 @@ def interactive(targets=(), interval_s=DISCOVERY_INTERVAL_S, target_specs=(), lo
     change (~) or are disconnected (-). Enter lists the devices currently responding.
     With timestamps, each event line starts with the time. columns are the
     device columns shown; long lines are cut at the window edge unless wrap.
-    Returns on Ctrl+C.
+    Returns on Ctrl+C; returns 1 at once if discovery can't start.
     """
     console = Console()
 
@@ -1075,8 +1085,8 @@ def interactive(targets=(), interval_s=DISCOVERY_INTERVAL_S, target_specs=(), lo
         discovery.start()
     except (OSError, RuntimeError) as exc:
         logging.exception("Discovery failed to start")
-        print(f"\nERROR: {exc}")
-        return
+        print(f"\nERROR: {exc}", file=sys.stderr)
+        return 1
 
     try:
         print_header(console, discovery, target_specs, timestamps, columns, wrap)
@@ -1393,10 +1403,12 @@ def main():
         list_once(targets, args.interval, args.target, local, children=not args.no_children,
                   columns=columns, wrap=args.wrap)
     else:
-        interactive(
+        status = interactive(
             targets, interval_s=args.interval, target_specs=args.target, local=local,
             children=not args.no_children, timestamps=args.timestamps, columns=columns, wrap=args.wrap,
         )
+        if status:
+            return status  # failed to start
     if log_file:
         print(f"Log: {log_file}")
     return 0
