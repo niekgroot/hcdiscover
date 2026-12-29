@@ -575,6 +575,18 @@ def self_signed_certificate(common_name, days=3650):
 # ----------------------------------------------------------------------
 
 
+def proxy_certificate(folder=None):
+    """(cert_file, key_file) for --proxy without --proxy-cert: the first .pem
+    file, by name, in this script's folder, and the first .key file there,
+    if any (else the key must be in the .pem). (None, None) if there is no
+    .pem: a self-signed certificate is made instead."""
+    folder = Path(folder) if folder else Path(__file__).resolve().parent
+    pems, keys = sorted(folder.glob("*.pem")), sorted(folder.glob("*.key"))
+    if not pems:
+        return None, None
+    return str(pems[0]), (str(keys[0]) if keys else None)
+
+
 class Proxy:
     """Makes this tool an HControl router, like a MUSE controller: it answers
     disco requests with its own @disco ("mode":"router"), and on its HControl
@@ -590,7 +602,8 @@ class Proxy:
     is listed) and this tool itself.
 
     Secure HControl (starttls, then TLS on the same connection) uses
-    cert_file/key_file, or a self-signed certificate made at start. Plain
+    cert_file/key_file (see proxy_certificate()), or a self-signed
+    certificate made at start. Plain
     HControl is accepted too, unless tls_only. Other commands are answered
     with an error.
 
@@ -626,8 +639,14 @@ class Proxy:
     def start(self):
         self._tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         if self.cert_file:
-            self._tls.load_cert_chain(self.cert_file, self.key_file)
-            self.certificate = f"certificate {self.cert_file}"
+            try:
+                self._tls.load_cert_chain(self.cert_file, self.key_file)
+            except (OSError, ssl.SSLError) as exc:
+                files = self.cert_file + (f" with key {self.key_file}" if self.key_file else "")
+                raise RuntimeError(f"Cannot use certificate {files}: {exc}") from exc
+            cert = Path(self.cert_file).resolve()
+            shown = cert.name if cert.parent == Path(__file__).resolve().parent else self.cert_file
+            self.certificate = f"certificate {shown}"
         else:
             certificate, key = self_signed_certificate(self.name)
             # load_cert_chain takes files only: written for a moment, then deleted.
@@ -1838,8 +1857,9 @@ def main():
     p.add_argument(
         "--proxy-cert",
         metavar="FILE",
-        help="certificate (PEM) for --proxy's secure HControl; may include the key. Default: a "
-             "self-signed certificate made at start",
+        help="certificate (PEM) for --proxy's secure HControl, followed by any intermediate certificates; "
+             "may include the key. Default: the first .pem file in this script's folder (with the first "
+             ".key file there), else a self-signed certificate made at start",
     )
     p.add_argument("--proxy-key", metavar="FILE", help="private key (PEM) for --proxy-cert, if not in it")
     p.add_argument(
@@ -1902,8 +1922,8 @@ def main():
                 ipaddress.IPv4Address(address)
             except ValueError:
                 p.error(f"--proxy: {address!r} is not an IPv4 address")
-        proxy = Proxy(addresses, args.proxy_port, args.proxy_name, args.proxy_cert, args.proxy_key,
-                      args.proxy_tls_only)
+        cert_file, key_file = (args.proxy_cert, args.proxy_key) if args.proxy_cert else proxy_certificate()
+        proxy = Proxy(addresses, args.proxy_port, args.proxy_name, cert_file, key_file, args.proxy_tls_only)
 
     targets = [(addr, HCONTROL_PORT) for addr in extra]
     local = not args.no_local
