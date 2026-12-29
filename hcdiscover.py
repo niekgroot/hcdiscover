@@ -284,6 +284,31 @@ def local_interfaces():
     return interfaces
 
 
+def interface_macs():
+    """{interface name: "AA:BB:CC:DD:EE:FF"} from getifaddrs: the link-layer
+    entries (AF_LINK on macOS, AF_PACKET on Linux). Empty on Windows."""
+    if sys.platform == "win32":
+        return {}
+    macs = {}
+
+    def visit(name, ifa):
+        raw = ctypes.string_at(ifa.addr, 20)
+        if sys.platform.startswith("linux"):
+            if int.from_bytes(raw[0:2], sys.byteorder) != 17:  # AF_PACKET: struct sockaddr_ll
+                return
+            length, mac = raw[11], raw[12:20]
+        else:
+            if raw[1] != 18:  # AF_LINK: struct sockaddr_dl, the address after the name
+                return
+            raw = ctypes.string_at(ifa.addr, max(raw[0], 8))
+            length, mac = raw[6], raw[8 + raw[5]:]
+        if length == 6 and any(mac[:6]):
+            macs[name] = ":".join(f"{b:02X}" for b in mac[:6])
+
+    _walk_ifaddrs(visit)
+    return macs
+
+
 def broadcast_interfaces():
     """local_interfaces(), or just the default interface if they can't be
     listed; none if there is no network at all."""
@@ -585,8 +610,10 @@ class Proxy:
         self.on_client = on_client or (lambda line: None)
         self.certificate = None  # description, once started
         self.discovery = None  # set by Discovery
-        mac = uuid.getnode()
-        self.mac = ":".join(f"{mac:012X}"[i:i + 2] for i in range(0, 12, 2))
+        # uuid.getnode() is the fallback (Windows): a made-up address when it
+        # finds none (locally administered or multicast bit set), left out.
+        node = uuid.getnode()
+        self.mac = "" if node & 0x030000000000 else ":".join(f"{node:012X}"[i:i + 2] for i in range(0, 12, 2))
         self.guid = str(uuid.uuid5(uuid.NAMESPACE_DNS, f"{self.name}.hcdiscover"))
         self._tls = None
         self._servers = []  # listening TCP sockets
@@ -675,10 +702,13 @@ class Proxy:
             "family": "hcdiscover", "version": "", "devicestate": "Running", "mac": self.mac,
             "serialnumber": "", "guid": self.guid, "label": "", "location": "",
         }
+        # The MAC address and subnet mask of the interface with that address.
         try:
-            for _, address, _, network in local_interfaces():
-                if address == local_ip and network is not None:
-                    info["subnetmask"] = str(network.netmask)
+            for name, address, _, network in local_interfaces():
+                if address == local_ip:
+                    if network is not None:
+                        info["subnetmask"] = str(network.netmask)
+                    info["mac"] = interface_macs().get(name) or self.mac
         except (OSError, AttributeError, ValueError):
             pass
         return info
