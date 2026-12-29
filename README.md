@@ -225,6 +225,16 @@ What the proxy does and does not do:
 
 Other HControl tools on the same computer may not receive the proxy's answers to their discovery requests, which are sent to this computer's port 4197; use them from another computer.
 
+### With AVX Manager
+
+AVX Manager finds the proxy by itself, by broadcast, as it finds a MUSE: it does not need to be added under Managing Subnet Devices. It is shown as a device of its own (manufacturer, family and model `hcdiscover`; firmware version the tool's version), and the devices it lists are shown alongside the others, not as its children. What we found in testing with AVX Manager:
+
+- **AVX Manager uses plain HControl**, also to fetch the proxy's list. Do not use `--proxy-tls-only` with it.
+- **It shows a listed device only if it can reach it.** The computer running AVX Manager needs a route to the device's subnet; without one, the device is left out, even though it is in the list.
+- **Devices that accept only secure HControl** (insecure HControl disabled) are shown from the list, but AVX Manager cannot manage them: it talks to them over plain HControl, which they refuse. The proxy passes on discovery only, not the connections themselves.
+- **A device listed under Managing Subnet Devices** that AVX Manager cannot talk to, such as one that accepts only secure HControl, was not shown from the proxy's list either. Remove it there to see it.
+- **Other controllers fetch the list too.** A Soundweb OMNI passes the devices it finds there on in its own list (not the controllers), so AVX Manager may also see them through the OMNI.
+
 ## Other programs using UDP port 4197
 
 Replies always arrive on UDP port 4197. If another program uses that port at the same time (a second copy of this tool, AVX Manager, or the MUSE VS Code Extension), only one of them receives the replies. On macOS that is the program that opened the port most recently.

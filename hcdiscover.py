@@ -615,6 +615,7 @@ class Proxy:
         node = uuid.getnode()
         self.mac = "" if node & 0x030000000000 else ":".join(f"{node:012X}"[i:i + 2] for i in range(0, 12, 2))
         self.guid = str(uuid.uuid5(uuid.NAMESPACE_DNS, f"{self.name}.hcdiscover"))
+        self.version = tool_version()[0]  # shown as the proxy's firmware version
         self._tls = None
         self._servers = []  # listening TCP sockets
         self._udp = []      # UDP sockets on the port, when it isn't 4197
@@ -699,7 +700,7 @@ class Proxy:
         info = {
             "ip": local_ip, "port": self.port, "name": self.name, "mode": "router",
             "classname": "hcdiscover.proxy", "manufacturer": "hcdiscover", "model": "hcdiscover",
-            "family": "hcdiscover", "version": "", "devicestate": "Running", "mac": self.mac,
+            "family": "hcdiscover", "version": self.version, "devicestate": "Running", "mac": self.mac,
             "serialnumber": "", "guid": self.guid, "label": "", "location": "",
         }
         # The MAC address and subnet mask of the interface with that address.
